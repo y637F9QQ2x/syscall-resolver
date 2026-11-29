@@ -1,0 +1,10 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["syscall_resolver"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true

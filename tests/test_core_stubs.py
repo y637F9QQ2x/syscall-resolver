@@ -1,0 +1,559 @@
+"""Known-answer and negative tests for core.stubs."""
+
+import pytest
+
+from syscall_resolver.core import stubs as S
+from syscall_resolver.core.errors import ParseError
+from synth import u32, wow64_stub, x64_stub_win10, x64_stub_win7, x86_int2e_stub, x86_native_stub
+
+# Byte sequences copied from Windows 11 24H2 (10.0.26100.9818) system DLLs.
+NT_ALLOCATE_VIRTUAL_MEMORY_X64 = bytes.fromhex("4c 8b d1 b8 18 00 00 00 f6 04 25 08 03 fe 7f 01 75 03 0f 05 c3 cd 2e c3")
+NT_USER_SET_CLASS_LONG_PTR_X64 = bytes.fromhex("4c 8b d1 b8 db 15 00 00 f6 04 25 08 03 fe 7f 01 75 03 0f 05 c3 cd 2e c3")
+ZW_QUERY_SYSTEM_TIME_X64 = bytes.fromhex("e9 9b 4a f8 ff 66 66 66 0f 1f 84 00 00 00 00 00")
+WOW64_WORKER_FACTORY_WORKER_READY = bytes.fromhex("b8 01 00 03 00 ba 20 a2 33 4b ff d2 c2 04 00 90")
+WOW64_QUERY_INFORMATION_PROCESS = bytes.fromhex(
+    "b8 19 00 00 00 e8 00 00 00 00 5a 80 7a 14 4b 75 0e 64 ff 15 c0 00 00 00 c2 14 00")
+KERNEL32_NOT_A_STUB = bytes.fromhex("49 c1 e0 05 4c 8b d1 b8 01 00 00 00 41 f6 44 08 40 02 74 3e")
+
+PAD = b"\xcc" * 8
+
+
+def only(stubs):
+    assert len(stubs) == 1, stubs
+    return stubs[0]
+
+
+# --------------------------------------------------------------------------- x64 direct
+
+
+def test_real_win11_ntdll_stub():
+    stub = only(S.detect_stubs(PAD + NT_ALLOCATE_VIRTUAL_MEMORY_X64 + PAD))
+    assert (stub.offset, stub.ssn, stub.kind, stub.score, stub.detail) == (8, 0x18, "direct", 0.95, "syscall")
+    assert stub.instruction_bytes == NT_ALLOCATE_VIRTUAL_MEMORY_X64[:20]
+    assert stub.end == 28 and stub.ssn_known
+
+
+def test_real_win32u_stub_has_win32k_ssn():
+    assert only(S.detect_stubs(NT_USER_SET_CLASS_LONG_PTR_X64)).ssn == 0x15DB
+
+
+def test_windows7_style_stub():
+    stub = only(S.detect_stubs(PAD + x64_stub_win7(0x0F)))
+    assert (stub.offset, stub.ssn, stub.kind, stub.score) == (8, 0x0F, "direct", 0.95)
+    assert stub.instruction_bytes == bytes.fromhex("4c 8b d1 b8 0f 00 00 00 0f 05")
+
+
+def test_int2e_transfer_on_x64():
+    stub = only(S.detect_stubs(bytes.fromhex("4c 8b d1 b8 26 00 00 00 cd 2e c3")))
+    assert (stub.ssn, stub.kind, stub.detail, stub.score) == (0x26, "direct", "int 2Eh", 0.9)
+
+
+@pytest.mark.parametrize("code, offset", [
+    ("49 89 ca b8 18 00 00 00 0f 05 c3", 0),  # NASM encoding of mov r10, rcx
+    ("b8 18 00 00 00 4c 8b d1 0f 05 c3", 0),  # mov eax first
+    ("4c 8b d1 b8 18 00 00 00 90 0f 1f 00 66 90 0f 1f 40 00 0f 05", 0),  # four padding instructions
+    ("cc cc b8 18 00 00 00 49 89 ca 0f 05", 2),
+])
+def test_non_canonical_direct_stubs_score_lower(code, offset):
+    stub = only(S.detect_stubs(bytes.fromhex(code)))
+    assert (stub.offset, stub.ssn, stub.kind, stub.score) == (offset, 0x18, "direct", 0.9)
+
+
+@pytest.mark.parametrize("code", [
+    "4c 8b d1 b8 18 00 01 00 0f 05",  # upper 16 bits of the immediate set
+    "4c 8b d0 b8 18 00 00 00 0f 05",  # mov r10, rax
+    "4c 8b d1 b8 18 00 00 00 0f 06",  # clts, not syscall
+    "4c 8b d1 b8 18 00 00 00 75 04 0f 05",  # jne with an unexpected displacement
+    "4c 8b d1 b8 18 00 00 00 90 90 90 90 90 0f 05",  # five padding instructions
+    "4c 8b d1 b8 18 00 00",  # truncated immediate
+    "4c 8b d1 b8 18 00 00 00 0f",  # truncated syscall
+    "4c 8b d1 8b c0 0f 05",  # mov eax, eax is not a load
+    "4c 8b d1 41 ff e3",  # bare mov r10, rcx; jmp r11
+    "b8 18 00 00 00 0f 05",  # no mov r10, rcx at all
+])
+def test_lookalikes_are_rejected(code):
+    assert S.detect_stubs(bytes.fromhex(code)) == []
+
+
+def test_the_real_x64_query_system_time_jump_is_not_a_stub():
+    assert S.detect_stubs(ZW_QUERY_SYSTEM_TIME_X64 * 4) == []
+
+
+def test_kernel32_mov_r10_rcx_code_is_not_reported():
+    # Regression: ordinary code "mov r10, rcx; mov eax, 1" next to "shl r8, 5" in kernel32.dll.
+    assert S.detect_stubs(KERNEL32_NOT_A_STUB + bytes.fromhex("0f b6 40 04 c3")) == []
+
+
+def test_several_stubs_are_reported_in_order():
+    data = b"".join(x64_stub_win10(ssn) for ssn in (7, 3, 9))
+    assert [(s.offset, s.ssn) for s in S.detect_stubs(data)] == [(0, 7), (32, 3), (64, 9)]
+
+
+# --------------------------------------------------------------------------- x64 indirect
+
+STUB_HEAD = bytes.fromhex("4c 8b d1 b8 18 00 00 00")
+
+
+@pytest.mark.parametrize("tail, detail", [
+    ("41 ff e3", "jmp r11"),
+    ("41 ff e7", "jmp r15"),
+    ("ff e0", "jmp rax"),
+])
+def test_register_jumps(tail, detail):
+    stub = only(S.detect_stubs(STUB_HEAD + bytes.fromhex(tail)))
+    assert (stub.ssn, stub.kind, stub.score, stub.detail) == (0x18, "indirect", 0.8, detail)
+    assert stub.instruction_bytes == STUB_HEAD + bytes.fromhex(tail)
+
+
+def test_jmp_rel32_to_gadget_in_buffer():
+    gadget_at = 40
+    data = bytearray(STUB_HEAD + b"\xe9" + u32(gadget_at - 13) + b"\xcc" * 64)
+    data[gadget_at:gadget_at + 3] = b"\x0f\x05\xc3"
+    stub = only(S.detect_stubs(bytes(data), find_resolvers=False))
+    assert (stub.kind, stub.score) == ("indirect", 0.9)
+    assert "gadget at offset 0x28" in stub.detail
+
+
+def test_jmp_rel32_to_non_gadget_and_outside():
+    inside = only(S.detect_stubs(STUB_HEAD + b"\xe9" + u32(2) + b"\x90" * 8))
+    assert (inside.kind, inside.score) == ("indirect", 0.6)
+    outside = only(S.detect_stubs(STUB_HEAD + b"\xe9" + u32(0x7FFF0000)))
+    assert (outside.kind, outside.score) == ("indirect", 0.8)
+    assert "outside" in outside.detail
+
+
+def test_jmp_rip_pointer_zero_means_runtime_target():
+    stub = only(S.detect_stubs(STUB_HEAD + b"\xff\x25" + u32(2) + b"\xcc\xcc" + b"\x00" * 8))
+    assert (stub.kind, stub.score) == ("indirect", 0.8)
+    assert "run time" in stub.detail
+    assert stub.instruction_bytes == STUB_HEAD + b"\xff\x25" + u32(2)
+
+
+def test_jmp_rip_pointer_followed_with_base():
+    base = 0x180000000
+    data = bytearray(STUB_HEAD + b"\xff\x25" + u32(0) + b"\x00" * 8 + b"\xcc" * 8 + b"\x0f\x05\xc3")
+    data[14:22] = (base + 30).to_bytes(8, "little")
+    stub = only(S.detect_stubs(bytes(data), base=base))
+    assert (stub.kind, stub.score) == ("indirect", 0.9)
+    # Without the right base the same pointer lands outside the buffer.
+    assert only(S.detect_stubs(bytes(data))).score == 0.8
+
+
+def test_jmp_rip_pointer_slot_outside_buffer():
+    stub = only(S.detect_stubs(STUB_HEAD + b"\xff\x25" + u32(0x1000)))
+    assert (stub.kind, stub.score) == ("indirect", 0.8)
+    assert "outside" in stub.detail
+
+
+def test_mov_imm64_then_jmp_same_register():
+    base = 0x7FF600000000
+    gadget = 40
+    data = bytearray(STUB_HEAD + b"\x49\xbb" + (base + gadget).to_bytes(8, "little") + b"\x41\xff\xe3" + b"\xcc" * 32)
+    data[gadget:gadget + 3] = b"\x0f\x05\xc3"
+    stub = only(S.detect_stubs(bytes(data), base=base))
+    assert (stub.kind, stub.score) == ("indirect", 0.9)
+    assert stub.detail.startswith("mov r11, imm64; jmp r11")
+    rax = only(S.detect_stubs(STUB_HEAD + b"\x48\xb8" + (0x1234).to_bytes(8, "little") + b"\xff\xe0"))
+    assert (rax.kind, rax.score) == ("indirect", 0.8)
+    assert rax.detail.startswith("mov rax, imm64; jmp rax")
+
+
+def test_mov_imm64_then_jmp_other_register_is_rejected():
+    assert S.detect_stubs(STUB_HEAD + b"\x49\xbb" + b"\x00" * 8 + b"\x41\xff\xe2") == []
+
+
+# --------------------------------------------------------------------------- x64 dynamic (run-time SSN)
+
+
+@pytest.mark.parametrize("code, score, offset", [
+    ("4c 8b d1 8b 05 f2 0f 00 00 0f 05 c3", 0.7, 0),  # Hell's Gate HellDescent: mov eax, [rip+X]
+    ("8b 05 10 00 00 00 4c 8b d1 0f 05 c3", 0.7, 0),  # load placed before mov r10, rcx
+    ("4c 8b d1 8b c1 0f 05 c3", 0.7, 0),  # mov eax, ecx
+    ("4c 8b d1 41 8b c3 0f 05 c3", 0.7, 0),  # mov eax, r11d
+    ("4c 8b d1 0f b7 05 00 01 00 00 0f 05", 0.7, 0),  # movzx eax, word ptr [rip+X]
+    ("4c 8b d1 0f 05 c3", 0.6, 0),  # SysWhispers2: EAX comes from a call before the stub
+    ("cc 4c 8b d1 cd 2e", 0.6, 1),
+])
+def test_dynamic_ssn_stubs(code, score, offset):
+    stub = only(S.detect_stubs(bytes.fromhex(code)))
+    assert (stub.kind, stub.ssn, stub.score, stub.offset) == ("dynamic", S.SSN_UNKNOWN, score, offset)
+    assert not stub.ssn_known
+
+
+def test_dynamic_stub_with_jump():
+    stub = only(S.detect_stubs(bytes.fromhex("4c 8b d1 8b 05 00 01 00 00 41 ff e3")))
+    assert (stub.kind, stub.score) == ("dynamic", 0.6)
+    assert stub.detail.endswith("jmp r11")
+
+
+# --------------------------------------------------------------------------- hooked stubs
+
+
+def stub_array(first_ssn, count, stub=x64_stub_win10):
+    return bytearray(b"".join(stub(first_ssn + i) for i in range(count)))
+
+
+def by_offset(stubs):
+    return {s.offset: s for s in stubs}
+
+
+def test_hooked_stubs_inferred_from_neighbours():
+    data = stub_array(0x20, 8)
+    data[3 * 32:3 * 32 + 5] = b"\xe9" + u32(0x1000)  # jmp rel32 at +0
+    data[4 * 32:4 * 32 + 14] = b"\xff\x25" + u32(0) + (0x7FF612340000).to_bytes(8, "little")  # jmp [rip] at +0
+    data[6 * 32 + 8:6 * 32 + 13] = b"\xe9" + u32(0x2000)  # jump placed after mov eax
+    found = by_offset(S.detect_stubs(bytes(data)))
+    assert [found[i * 32].kind for i in range(8)] == [
+        "direct", "direct", "direct", "hooked", "hooked", "direct", "hooked", "direct"]
+    assert [found[i * 32].ssn for i in range(8)] == list(range(0x20, 0x28))
+    assert found[96].score == 0.8 and "both neighbours agree" in found[96].detail
+    assert found[96].instruction_bytes == data[96:101]
+    assert found[128].detail.startswith("jmp qword ptr [rip+disp32] at +0")
+    assert found[192].score == 0.85 and found[192].detail.startswith("jmp rel32 at +8; the intact immediate SSN")
+    assert found[192].instruction_bytes == bytes(data[192:205])
+
+
+@pytest.mark.parametrize("hook, description", [
+    (b"\x48\xb8" + b"\x11" * 8 + b"\xff\xe0", "mov rax, imm64; jmp rax at +0"),
+    (b"\x49\xbb" + b"\x11" * 8 + b"\x41\xff\xe3", "mov r11, imm64; jmp r11 at +0"),
+    (b"\x68" + u32(0x12345678) + b"\xc3", "push imm32; ret at +0"),
+    (b"\x4c\x8b\xd1\xe9" + u32(0x100), "jmp rel32 at +3"),
+    (b"\x4c\x8b\xd1\xb8\x23\x00\x00\x00\xff\x25" + u32(0), "jmp qword ptr [rip+disp32] at +8"),
+])
+def test_hook_shapes(hook, description):
+    data = stub_array(0x20, 6)
+    data[3 * 32:3 * 32 + len(hook)] = hook
+    stub = by_offset(S.detect_stubs(bytes(data)))[96]
+    assert (stub.kind, stub.ssn) == ("hooked", 0x23)
+    assert description in stub.detail
+
+
+def test_hooked_first_slot_is_one_sided():
+    data = stub_array(0x20, 5)
+    data[0:5] = b"\xe9" + u32(0x1000)
+    stub = by_offset(S.detect_stubs(bytes(data)))[0]
+    assert (stub.kind, stub.ssn, stub.score) == ("hooked", 0x20, 0.7)
+    assert "one neighbour" in stub.detail
+
+
+def test_windows7_stride_is_detected():
+    data = stub_array(0x50, 6, x64_stub_win7)
+    data[2 * 16:2 * 16 + 5] = b"\xe9" + u32(0x1000)
+    stub = by_offset(S.detect_stubs(bytes(data)))[32]
+    assert (stub.kind, stub.ssn) == ("hooked", 0x52)
+    assert "stride 0x10" in stub.detail
+
+
+def test_hook_that_also_destroyed_syscall_is_not_recovered():
+    data = stub_array(0x20, 7)
+    data[3 * 32:4 * 32] = b"\xe9" + u32(0x1000) + b"\xcc" * 27
+    data[4 * 32:4 * 32 + 5] = b"\xe9" + u32(0x1000)
+    found = by_offset(S.detect_stubs(bytes(data)))
+    assert 96 not in found
+    assert (found[128].kind, found[128].ssn, found[128].score) == ("hooked", 0x24, 0.7)
+
+
+def test_inconsistent_numbering_is_not_trusted():
+    data = stub_array(0x20, 3) + stub_array(0x30, 1) + stub_array(0x31, 3)
+    data[3 * 32:3 * 32 + 5] = b"\xe9" + u32(0x1000)  # slot between SSN 0x22 and 0x31: numbering jumps
+    assert 96 not in by_offset(S.detect_stubs(bytes(data)))
+
+
+def test_conflicting_one_sided_walks_are_rejected(monkeypatch):
+    monkeypatch.setattr(S, "_MAX_WALK", 2)
+    data = stub_array(0x10, 3) + stub_array(0x20, 3) + stub_array(0x40, 3)
+    for slot in (3, 4, 5):  # three hooked slots; walks of length 2 from both sides meet in slot 4
+        data[slot * 32:slot * 32 + 5] = b"\xe9" + u32(0x1000)
+    found = by_offset(S.detect_stubs(bytes(data)))
+    assert (found[96].kind, found[96].ssn) == ("hooked", 0x13)
+    assert 128 not in found
+    assert (found[160].kind, found[160].ssn) == ("hooked", 0x3F)
+
+
+def test_no_recovery_without_a_regular_stub_array():
+    data = bytearray(x64_stub_win10(5) + b"\xcc" * 32 + x64_stub_win10(9))
+    data[32:37] = b"\xe9" + u32(0x10)
+    assert [s.kind for s in S.detect_stubs(bytes(data))] == ["direct", "direct"]
+    hooked = stub_array(0x20, 6)
+    hooked[64:69] = b"\xe9" + u32(0x10)
+    assert all(s.kind == "direct" for s in S.detect_stubs(bytes(hooked), recover_hooked=False))
+
+
+# --------------------------------------------------------------------------- Hell's Gate resolvers
+
+SSN_EXTRACT = bytes.fromhex("0f b6 50 05 0f b6 40 04 c1 e2 08 0b c2 c3")  # movzx edx,[rax+5]; movzx eax,[rax+4]
+WALK = bytes.fromhex("48 83 c0 20 80 38 e9")  # add rax, 20h; cmp byte ptr [rax], 0E9h
+
+
+@pytest.mark.parametrize("head, start", [
+    ("81 38 4c 8b d1 b8", 0),  # cmp dword ptr [rax], 0B8D18B4Ch
+    ("81 7c 24 08 4c 8b d1 b8", 0),  # cmp dword ptr [rsp+8], imm32
+    ("3d 4c 8b d1 b8", 0),  # cmp eax, imm32
+    ("b9 4c 8b d1 b8", 0),  # mov ecx, imm32
+    ("68 4c 8b d1 b8", 0),  # push imm32
+    ("c7 45 f0 4c 8b d1 b8", 0),  # mov dword ptr [rbp-10h], imm32
+    ("41 81 38 4c 8b d1 b8", 1),  # REX prefix: reported at the opcode
+])
+def test_signature_constant_with_ssn_extraction(head, start):
+    stub = only(S.detect_stubs(bytes.fromhex(head) + bytes.fromhex("75 10") + SSN_EXTRACT))
+    assert (stub.kind, stub.ssn, stub.offset, stub.score) == ("hells_gate", S.SSN_UNKNOWN, start, 0.75)
+    assert "used as an immediate" in stub.detail and "reads the SSN bytes" in stub.detail
+
+
+def test_signature_with_extraction_and_neighbour_walk():
+    stub = only(S.detect_stubs(bytes.fromhex("81 38 4c 8b d1 b8 75 10") + WALK + SSN_EXTRACT))
+    assert (stub.kind, stub.score) == ("hells_gate", 0.85)
+    assert stub.detail.endswith("walks neighbouring stubs")
+
+
+MSVC_HELLS_GATE = bytes.fromhex(
+    "80 3c 08 4c 75 40"  # cmp byte ptr [rax+rcx], 4Ch
+    "80 7c 08 01 8b 75 39"  # cmp byte ptr [rax+rcx+1], 8Bh
+    "80 7c 08 02 d1 75 32"  # cmp byte ptr [rax+rcx+2], 0D1h
+    "80 7c 08 03 b8 75 2b"  # cmp byte ptr [rax+rcx+3], 0B8h
+    "80 7c 08 06 00 75 24"  # cmp byte ptr [rax+rcx+6], 0
+    "80 7c 08 07 00 75 1d"  # cmp byte ptr [rax+rcx+7], 0
+    "0f b6 54 08 05 0f b6 44 08 04 c1 e2 08 0b d0 c3")  # movzx edx,[rax+rcx+5]; movzx eax,[rax+rcx+4]
+
+
+def test_byte_compare_form_from_compiled_c():
+    stub = only(S.detect_stubs(b"\x90" * 4 + MSVC_HELLS_GATE))
+    assert (stub.kind, stub.offset, stub.score) == ("hells_gate", 4, 0.75)
+    assert "byte compares" in stub.detail
+    assert stub.instruction_bytes == MSVC_HELLS_GATE[:25]
+
+
+@pytest.mark.parametrize("code", [
+    MSVC_HELLS_GATE.replace(bytes.fromhex("80 7c 08 02 d1"), bytes.fromhex("80 7c 08 02 d2")),  # 3 of 4 constants
+    bytes.fromhex("81 38 4c 8b d1 b8 75 04") + WALK + b"\xc3",  # walking but no SSN extraction
+    bytes.fromhex("05 4c 8b d1 b8 75 04") + SSN_EXTRACT,  # add eax, imm32 is not a resolver form
+    b"\x4c\x8b\xd1\xb8" + SSN_EXTRACT,  # bare signature bytes (e.g. a data array)
+    KERNEL32_NOT_A_STUB + SSN_EXTRACT,
+])
+def test_resolver_negatives(code):
+    assert [s for s in S.detect_stubs(code) if s.kind == "hells_gate"] == []
+
+
+def test_resolver_detection_can_be_disabled_and_is_x64_only():
+    code = bytes.fromhex("81 38 4c 8b d1 b8 75 10") + SSN_EXTRACT
+    assert S.detect_stubs(code, find_resolvers=False) == []
+    assert S.detect_stubs(code, "x86") == []
+
+
+def test_nearby_resolver_signatures_are_reported_once():
+    code = bytes.fromhex("81 38 4c 8b d1 b8 75 10") + SSN_EXTRACT
+    assert len(S.detect_stubs(code + code)) == 1
+    assert len(S.detect_stubs(code + b"\x90" * 200 + code)) == 2
+
+
+@pytest.mark.parametrize("extract", [
+    "0f b7 48 04",  # movzx ecx, word ptr [rax+4]
+    "8a 48 05",  # mov cl, byte ptr [rax+5]
+    "66 8b 48 04",  # mov cx, word ptr [rax+4]
+    "66 41 8b 48 04",  # mov cx, word ptr [r8+4]
+    "80 78 06 00",  # cmp byte ptr [rax+6], 0
+])
+def test_ssn_extraction_variants(extract):
+    stub = only(S.detect_stubs(bytes.fromhex("3d 4c 8b d1 b8 75 08") + bytes.fromhex(extract) + b"\xc3"))
+    assert stub.kind == "hells_gate"
+
+
+@pytest.mark.parametrize("walk", ["48 c1 e1 05", "48 6b c9 20", "3c e9", "48 83 e8 20"])
+def test_walk_variants(walk):
+    code = bytes.fromhex("3d 4c 8b d1 b8 75 08") + bytes.fromhex(walk) + SSN_EXTRACT
+    assert only(S.detect_stubs(code)).score == 0.85
+
+
+# --------------------------------------------------------------------------- x86
+
+
+def test_windows10_native_x86_stub():
+    stub = only(S.detect_stubs(PAD + x86_native_stub(0x55), "x86"))
+    assert (stub.offset, stub.ssn, stub.kind, stub.score) == (8, 0x55, "sysenter", 0.8)
+    assert stub.instruction_bytes == x86_native_stub(0x55)[:10]
+    assert "helper at offset 0x15" in stub.detail
+
+
+@pytest.mark.parametrize("code, kind, score, ssn", [
+    ("b8 18 00 00 00 8b d4 0f 34 c3", "sysenter", 0.85, 0x18),
+    ("b8 18 00 00 00 89 e2 0f 34 c3", "sysenter", 0.85, 0x18),
+    ("b8 18 00 00 00 ba 00 03 fe 7f ff 12 c2 08 00", "sysenter", 0.8, 0x18),
+    ("b8 18 00 00 00 b9 00 00 00 00 8d 54 24 04 64 ff 15 c0 00 00 00 83 c4 04 c2 14 00", "wow64", 0.85, 0x18),
+    ("b8 18 00 00 00 33 c9 8d 54 24 04 64 ff 15 c0 00 00 00", "wow64", 0.85, 0x18),
+])
+def test_x86_stub_shapes(code, kind, score, ssn):
+    stub = only(S.detect_stubs(bytes.fromhex(code), "x86"))
+    assert (stub.kind, stub.score, stub.ssn) == (kind, score, ssn)
+
+
+def test_int2e_stub():
+    stub = only(S.detect_stubs(x86_int2e_stub(0x3A), "i386"))
+    assert (stub.kind, stub.ssn, stub.score) == ("int2e", 0x3A, 0.85)
+
+
+def test_int2e_through_call():
+    code = b"\xb8" + u32(0x12) + b"\xe8\x03\x00\x00\x00\xc2\x08\x00\x8d\x54\x24\x04\xcd\x2e\xc3"
+    stub = only(S.detect_stubs(code, "x86"))
+    assert (stub.kind, stub.score) == ("int2e", 0.8)
+
+
+def test_real_wow64_stub_low_word_is_the_ssn():
+    stub = only(S.detect_stubs(WOW64_WORKER_FACTORY_WORKER_READY * 1, "x86"))
+    assert (stub.kind, stub.ssn) == ("wow64", 1)
+    assert stub.detail == "mov edx, 0x4b33a220; call edx; upper 16 bits of EAX (0x3) are not part of the SSN"
+
+
+def test_real_wow64_self_checking_stub():
+    stub = only(S.detect_stubs(WOW64_QUERY_INFORMATION_PROCESS, "x86"))
+    assert (stub.kind, stub.ssn, stub.detail) == ("wow64", 0x19, "call dword ptr fs:[0C0h]")
+
+
+def test_wow64_array():
+    data = b"".join(wow64_stub(ssn, high=ssn % 4) for ssn in range(10))
+    assert [(s.offset, s.ssn, s.kind) for s in S.detect_stubs(data, "x86")] == [
+        (16 * i, i, "wow64") for i in range(10)]
+
+
+@pytest.mark.parametrize("code", [
+    "b8 18 00 01 00 0f 34",  # upper bits set on a native stub
+    "b8 18 00 00 00 0f 35",  # sysexit
+    "b8 18 00 00 00 ba 00 00 00 00 ff d3",  # call ebx
+    "b8 18 00 00 00 ba 01 03 fe 7f ff 12",  # call [edx] with the wrong address
+    "b8 18 00 00 00 e8 03 00 00 00 c2 08 00 90 90 c3",  # call to something else
+    "b8 18 00 00 00 e8 00 00 00 80",  # call outside the buffer
+    "b8 18 00 00 00 e8 00 00 00 00 e8 00 00 00 00 0f 34",  # helpers are followed one level only
+    "b8 18 00 00",  # truncated
+])
+def test_x86_lookalikes_are_rejected(code):
+    assert S.detect_stubs(bytes.fromhex(code), "x86") == []
+
+
+def test_x64_stubs_are_not_reported_in_x86_mode():
+    assert S.detect_stubs(NT_ALLOCATE_VIRTUAL_MEMORY_X64, "x86") == []
+
+
+# --------------------------------------------------------------------------- match_stub_at
+
+
+def test_match_stub_at_exact_offsets():
+    data = PAD + NT_ALLOCATE_VIRTUAL_MEMORY_X64
+    assert S.match_stub_at(data, 8).ssn == 0x18
+    assert S.match_stub_at(data, 9) is None
+    assert S.match_stub_at(data, 0) is None
+    assert S.match_stub_at(data, len(data)) is None
+    assert S.match_stub_at(data, -1) is None
+
+
+def test_match_stub_at_forms():
+    assert S.match_stub_at(bytes.fromhex("b8 18 00 00 00 4c 8b d1 0f 05"), 0).ssn == 0x18
+    assert S.match_stub_at(bytes.fromhex("b8 18 00 00 00 4c 8b d1 0f 06"), 0) is None
+    assert S.match_stub_at(bytes.fromhex("4c 8b d1 8b 05 00 00 00 00 0f 05"), 0).kind == "dynamic"
+    # a load in front of the prologue makes the stub start earlier, so it does not start at 6
+    assert S.match_stub_at(bytes.fromhex("8b 05 00 00 00 00 4c 8b d1 0f 05"), 6) is None
+    assert S.match_stub_at(bytes.fromhex("90 90 90"), 0) is None
+    assert S.match_stub_at(x86_native_stub(7), 0, "x86").ssn == 7
+    assert S.match_stub_at(x86_native_stub(7), 1, "x86") is None
+
+
+# --------------------------------------------------------------------------- API contract
+
+
+@pytest.mark.parametrize("alias, expected", [
+    ("x64", "x64"), ("X86_64", "x64"), (" amd64 ", "x64"), ("x86-64", "x64"),
+    ("x86", "x86"), ("i386", "x86"), ("i686", "x86"), ("IA32", "x86"),
+])
+def test_normalize_arch(alias, expected):
+    assert S.normalize_arch(alias) == expected
+
+
+@pytest.mark.parametrize("bad", ["arm64", "", None, 64])
+def test_unsupported_arch(bad):
+    with pytest.raises(ValueError):
+        S.normalize_arch(bad)
+    with pytest.raises(ValueError):
+        S.detect_stubs(b"", bad)
+
+
+def test_input_types_and_base():
+    for data in (bytearray(NT_ALLOCATE_VIRTUAL_MEMORY_X64), memoryview(NT_ALLOCATE_VIRTUAL_MEMORY_X64)):
+        assert only(S.detect_stubs(data)).ssn == 0x18
+    with pytest.raises(TypeError):
+        S.detect_stubs("4c8bd1")
+    with pytest.raises(ValueError):
+        S.detect_stubs(b"", base=-1)
+    assert S.detect_stubs(b"") == [] and S.detect_stubs(b"", "x86") == []
+
+
+def test_hard_caps(monkeypatch):
+    monkeypatch.setattr(S, "MAX_SCAN_BYTES", 16)
+    with pytest.raises(ParseError):
+        S.detect_stubs(b"\x00" * 17)
+    monkeypatch.setattr(S, "MAX_SCAN_BYTES", 1 << 20)
+    monkeypatch.setattr(S, "MAX_STUBS", 2)
+    with pytest.raises(ParseError):
+        S.detect_stubs(x64_stub_win7(1) * 3)
+    with pytest.raises(ParseError):
+        S.detect_stubs(x86_int2e_stub(1) * 3, "x86")
+    with pytest.raises(ParseError):
+        S.detect_stubs((bytes.fromhex("81 38 4c 8b d1 b8 75 10") + SSN_EXTRACT + b"\x90" * 200) * 3)
+
+
+def test_work_caps_bound_pathological_input(monkeypatch):
+    monkeypatch.setattr(S, "MAX_CANDIDATES", 10)
+    S.detect_stubs(b"\x4c\x8b\xd1" * 10)  # exactly at the cap
+    with pytest.raises(ParseError, match="candidate stub positions"):
+        S.detect_stubs(b"\x4c\x8b\xd1" * 11)
+    with pytest.raises(ParseError, match="candidate stub positions"):
+        S.detect_stubs(b"\xb8" * 11, "x86")
+    monkeypatch.setattr(S, "MAX_RESOLVER_CANDIDATES", 3)
+    with pytest.raises(ParseError, match="resolver candidates"):
+        S.detect_stubs(b"\x3d\x4c\x8b\xd1\xb8" * 4)
+    clusters = bytes.fromhex("80 38 4c 80 38 8b 80 38 d1 80 38 b8")
+    assert S.detect_stubs(clusters * 3) == []
+    with pytest.raises(ParseError, match="resolver candidates"):
+        S.detect_stubs(clusters * 4)
+
+
+def test_pathological_inputs_finish_quickly():
+    import time
+
+    for data, arch in ((b"\x4c\x8b\xd1" * 50_000, "x64"), (b"\xb8" * 200_000, "x86"),
+                       (b"\x3d\x4c\x8b\xd1\xb8" * 20_000, "x64"), (bytes.fromhex("80 38 4c 80 38 8b 80 38 d1 80 38 b8")
+                                                                   * 10_000, "x64"),
+                       (b"\x4c\x8b\xd1\x0f\x05" * 40_000, "x64")):
+        started = time.perf_counter()
+        try:
+            S.detect_stubs(data, arch)
+        except ParseError:
+            pass
+        assert time.perf_counter() - started < 20, arch
+
+
+def test_hooked_recovery_time_is_linear():
+    # Regression: replacing recovered stubs with list.index() made this input take minutes (quadratic).
+    import time
+
+    slots = 32_000
+    data = stub_array(0, slots)
+    for i in range(slots):
+        if i % 512 >= 3:  # three clean stubs, then 509 slots hooked by a jmp after "mov eax, SSN"
+            data[i * 32 + 8:i * 32 + 13] = b"\xe9" + u32(0x1000)
+    started = time.perf_counter()
+    found = S.detect_stubs(bytes(data), find_resolvers=False)
+    assert time.perf_counter() - started < 8
+    assert [(s.offset, s.ssn) for s in found] == [(i * 32, i % 0x10000) for i in range(slots)]
+    assert sum(s.kind == "hooked" for s in found) == slots - 3 * 63
+
+
+def test_overlapping_matches_prefer_known_ssn():
+    known = S.SyscallStub(10, 5, "direct", b"\x00" * 20)
+    dynamic = S.SyscallStub(4, -1, "dynamic", b"\x00" * 10)
+    resolver = S.SyscallStub(25, -1, "hells_gate", b"\x00" * 8)
+    later = S.SyscallStub(30, 6, "direct", b"\x00" * 4)
+    assert S._finalize([resolver, dynamic, later, known]) == [known, later]
+
+
+def test_kinds_are_documented_constants():
+    assert set(S.STUB_KINDS) == {"direct", "indirect", "hooked", "dynamic", "hells_gate", "sysenter", "int2e",
+                                 "wow64"}
+    assert S.MAX_STUB_SPAN >= max(len(x64_stub_win10(0)), len(WOW64_QUERY_INFORMATION_PROCESS))

@@ -1,0 +1,186 @@
+"""Seeded robustness tests: mutated and random inputs may only produce results or ParseError."""
+
+import random
+
+from syscall_resolver.core import pe_exports as P
+from syscall_resolver.core import scanner as SC
+from syscall_resolver.core import ssn_table as T
+from syscall_resolver.core import stubs as S
+from syscall_resolver.core import syscall_dll as D
+from syscall_resolver.core.errors import ParseError
+from synth import (Export, build_pe, mutate, ntdll_x64, u32, wow64_stub, x64_stub_win7, x64_stub_win10,
+                   x86_int2e_stub, x86_native_stub)
+
+ITERATIONS = 2500
+RESOLVER = bytes.fromhex("81 38 4c 8b d1 b8 75 10 48 83 c0 20 80 38 e9 0f b6 50 05 0f b6 40 04 c1 e2 08 0b c2 c3")
+MSVC_RESOLVER = bytes.fromhex(
+    "80 3c 08 4c 75 40 80 7c 08 01 8b 75 39 80 7c 08 02 d1 75 32 80 7c 08 03 b8 75 2b"
+    "80 7c 08 06 00 75 24 0f b6 54 08 05 0f b6 44 08 04 c3")
+
+
+def x64_corpus():
+    hooked = bytearray(b"".join(x64_stub_win10(0x20 + i) for i in range(8)))
+    hooked[96:101] = b"\xe9" + u32(0x1000)
+    hooked[128:142] = b"\xff\x25" + u32(0) + b"\x11" * 8
+    hooked[200:205] = b"\xe9" + u32(0x2000)
+    gadget = bytearray(bytes.fromhex("4c 8b d1 b8 18 00 00 00 e9") + u32(27) + b"\xcc" * 40)
+    gadget[40:43] = b"\x0f\x05\xc3"
+    return [
+        bytes(hooked),
+        bytes(gadget),
+        b"".join(x64_stub_win7(i) for i in range(6)),
+        RESOLVER + MSVC_RESOLVER,
+        bytes.fromhex("4c 8b d1 8b 05 f2 0f 00 00 0f 05 c3 8b 05 10 00 00 00 4c 8b d1 0f 05 c3 4c 8b d1 0f 05 c3"),
+        bytes.fromhex("4c 8b d1 b8 18 00 00 00 ff 25 02 00 00 00 cc cc") + b"\x00" * 8,
+        bytes.fromhex("4c 8b d1 b8 18 00 00 00 49 bb") + b"\x11" * 8 + bytes.fromhex("41 ff e3 b8 18 00 00 00 49 89 ca 0f 05"),
+        bytes.fromhex("49 c1 e0 05 4c 8b d1 b8 01 00 00 00 41 f6 44 08 40 02 74 3e"),
+    ]
+
+
+def x86_corpus():
+    return [
+        b"".join(wow64_stub(i, high=i % 3) for i in range(6)),
+        x86_native_stub(0x10) + x86_int2e_stub(0x11) + x86_native_stub(0x12),
+        bytes.fromhex("b8 19 00 00 00 e8 00 00 00 00 5a 80 7a 14 4b 75 0e 64 ff 15 c0 00 00 00 c2 14 00"),
+        bytes.fromhex("b8 18 00 00 00 ba 00 03 fe 7f ff 12 c2 08 00 b8 18 00 00 00 b9 00 00 00 00 8d 54 24 04"
+                      "64 ff 15 c0 00 00 00 83 c4 04 c2 14 00"),
+    ]
+
+
+def check_stubs(stubs, data, arch):
+    kinds = S.X64_KINDS if arch == "x64" else S.X86_KINDS
+    previous_end = 0
+    for stub in stubs:
+        assert isinstance(stub, S.SyscallStub)
+        assert 0 <= stub.offset < len(data) and stub.end <= len(data)
+        assert stub.offset >= previous_end  # sorted, non-overlapping
+        assert data[stub.offset:stub.end] == stub.instruction_bytes
+        assert 0 < len(stub.instruction_bytes) <= S.MAX_STUB_SPAN
+        assert stub.kind in kinds
+        assert stub.ssn == S.SSN_UNKNOWN or 0 <= stub.ssn <= 0xFFFF
+        assert 0.0 < stub.score <= 1.0
+        previous_end = stub.end
+
+
+def test_fuzz_stub_detector_x64():
+    rng = random.Random(0x5EED0001)
+    corpus = x64_corpus()
+    for _ in range(ITERATIONS):
+        data = mutate(rng, rng.choice(corpus))
+        base = rng.choice((0, 0x140000000, rng.randrange(1 << 47)))
+        try:
+            check_stubs(S.detect_stubs(data, "x64", base=base), data, "x64")
+        except ParseError:
+            pass
+
+
+def test_fuzz_stub_detector_x86():
+    rng = random.Random(0x5EED0002)
+    corpus = x86_corpus()
+    for _ in range(ITERATIONS):
+        data = mutate(rng, rng.choice(corpus))
+        try:
+            check_stubs(S.detect_stubs(data, "x86"), data, "x86")
+        except ParseError:
+            pass
+
+
+ALPHABET = bytes.fromhex(
+    "4c 8b d1 b8 00 0f 05 34 cd 2e e9 ff 25 41 e3 49 bb 48 ba d2 64 15 c0 80 3c 81 38 e8 89 ca 75 03 90 66"
+    "1f 44 8d 54 24 04 5a 7a 20 83 c1 6b b6 b7 8a c3 3d 68 c7 b9 f6 fe 7f 01 12")
+
+
+def test_fuzz_random_instruction_soup():
+    rng = random.Random(0x5EED0003)
+    for _ in range(ITERATIONS):
+        n = rng.randrange(0, 400)
+        data = bytes(rng.choice(ALPHABET) if rng.random() < 0.85 else rng.randrange(256) for _ in range(n))
+        for arch in ("x64", "x86"):
+            check_stubs(S.detect_stubs(data, arch), data, arch)
+            stub = S.match_stub_at(data, rng.randrange(n + 1), arch)
+            assert stub is None or isinstance(stub, S.SyscallStub)
+
+
+def pe_corpus():
+    plus = ntdll_x64([(0, "AccessCheck"), (1, "Close"), (2, "QuerySystemTime")], non_syscall_at=2)
+    wow = build_pe([Export("NtA", code=wow64_stub(1, high=3)), Export("ZwA", alias_of="NtA"),
+                    Export("NtB", code=wow64_stub(2)), Export("RtlFwd", forwarder="NTDLL.RtlB")],
+                   machine=0x14C, file_version=(10, 0, 26100, 1), unnamed=2)
+    mapped = build_pe([Export("NtA", code=x64_stub_win10(5)), Export("ZwA", alias_of="NtA")], mapped=True,
+                      file_version=(10, 0, 1, 2))
+    corpus = []
+    for pe, is_mapped in ((plus, False), (wow, False), (mapped, True)):
+        image = P.parse_pe_image(pe.data, mapped=is_mapped)
+        fields = list(pe.field_offsets.values())
+        directory = image.rva_to_offset(pe.export_dir_rva)
+        fields += list(range(directory, min(len(pe.data), directory + pe.export_dir_size), 2))
+        corpus.append((pe.data, fields, is_mapped))
+    return corpus
+
+
+def pe_rva(directory):
+    return directory.exports[0].rva if directory.exports else 0
+
+
+def test_fuzz_pe_parser_and_dll_analysis():
+    rng = random.Random(0x5EED0004)
+    corpus = pe_corpus()
+    for _ in range(ITERATIONS + 500):
+        data, fields, is_mapped = rng.choice(corpus)
+        mutated = mutate(rng, data, field_offsets=fields)
+        try:
+            image = P.parse_pe_image(mutated, mapped=is_mapped)
+            directory = P.parse_export_directory(mutated, image=image)
+            for export in directory.exports:
+                assert isinstance(export.name, str) and export.name
+                assert 0 <= export.rva <= 0xFFFFFFFF and export.ordinal >= 0
+            for rva in (rng.randrange(1 << 32), rng.randrange(0x4000), pe_rva(directory)):
+                span = image.rva_span(rva)
+                if span is not None:
+                    assert 0 <= span[0] and span[1] > 0 and span[0] + span[1] <= len(mutated)
+        except ParseError:
+            pass
+        try:
+            version = P.find_file_version(mutated)
+            assert version is None or version.count(".") == 3
+        except ParseError:
+            pass
+        try:
+            table = D.analyze_syscall_dll(mutated, mapped=is_mapped)
+            assert all(0 <= ssn <= 0xFFFF for ssn in table.ssns)
+        except ParseError:
+            pass
+
+
+def test_fuzz_ssn_database_loader():
+    rng = random.Random(0x5EED0005)
+    db = T.SsnDatabase()
+    db.add_table("10.0.26100.1-x64", {i: f"NtName{i}" for i in range(0, 40, 3)}, source="ntdll.dll")
+    db.add_table("10.0.26100.1-wow64", {1: "NtWow64A", 0x1000: "NtUserB"}, arch="wow64")
+    blobs = [db.to_gzip_bytes(), db.to_json_bytes()]
+    for _ in range(ITERATIONS):
+        blob = mutate(rng, rng.choice(blobs))
+        try:
+            parsed = T.SsnDatabase.from_bytes(blob)
+        except ParseError:
+            continue
+        for build in parsed:
+            assert parsed[build] and parsed.info(build).arch in T.TABLE_ARCHES
+
+
+def test_fuzz_scan_and_resolve():
+    rng = random.Random(0x5EED0006)
+    db = T.load_default_database()
+    corpus = [(d, "x64") for d in x64_corpus()] + [(d, "x86") for d in x86_corpus()]
+    for _ in range(2000):
+        data, arch = rng.choice(corpus)
+        data = mutate(rng, data)
+        base = rng.choice((0, 0x10000000, 0x140000000))
+        try:
+            results = SC.scan_syscalls(data, arch, db, rng.choice((None, "", "26100", "26100.9818")), base=base,
+                                       min_confidence=rng.random() * 0.5)
+        except ParseError:
+            continue
+        for r in results:
+            assert 0.0 <= r.confidence <= 1.0 and r.address == base + r.offset
+            assert all(isinstance(name, str) for name in r.names)
