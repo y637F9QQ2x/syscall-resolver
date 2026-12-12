@@ -6,16 +6,13 @@ from syscall_resolver.core.scanner import (UNRESOLVED_FACTOR, ResolvedSyscall, r
                                            scan_syscalls, select_builds)
 from syscall_resolver.core.ssn_table import SsnDatabase
 from syscall_resolver.core.stubs import SyscallStub, detect_stubs
-from synth import u32, wow64_stub, x64_stub_win10, x86_native_stub
-
-OLD, NEW = "10.0.26100.9549-x64", "10.0.26100.9818-x64"
+from synth import LAB_NEW as NEW
+from synth import LAB_OLD as OLD
+from synth import NEW_NAME, OLD_NAME, RENUMBERED_SSN, lab_database, u32, wow64_stub, x64_stub_win10, x86_native_stub
 
 
 def database():
-    db = SsnDatabase()
-    db.add_table(OLD, {0x18: "NtAllocateVirtualMemory", 0x115B: "NtDxgkGetNativeFenceLogDetail"})
-    db.add_table(NEW, {0x18: "NtAllocateVirtualMemory", 0x115B: "NtDxgkGetContextQos"})
-    return db
+    return lab_database()  # synthetic: two builds that disagree on RENUMBERED_SSN only
 
 
 def test_unambiguous_resolution():
@@ -28,12 +25,12 @@ def test_unambiguous_resolution():
 
 def test_ambiguous_ssn_lowers_confidence_and_build_filter_resolves_it():
     db = database()
-    [r] = scan_syscalls(x64_stub_win10(0x115B), "x64", db)
-    assert r.names == ["NtDxgkGetContextQos", "NtDxgkGetNativeFenceLogDetail"]  # tie: alphabetical
+    [r] = scan_syscalls(x64_stub_win10(RENUMBERED_SSN), "x64", db)
+    assert r.names == [NEW_NAME, OLD_NAME]  # tie: alphabetical
     assert r.ambiguous and r.confidence == pytest.approx(0.95 * 0.5)
     assert r.builds == [NEW]
-    [old] = scan_syscalls(x64_stub_win10(0x115B), "x64", db, "26100.9549")
-    assert old.names == ["NtDxgkGetNativeFenceLogDetail"] and old.confidence == 0.95 and old.builds == [OLD]
+    [old] = scan_syscalls(x64_stub_win10(RENUMBERED_SSN), "x64", db, "65000.1")
+    assert old.names == [OLD_NAME] and old.confidence == 0.95 and old.builds == [OLD]
 
 
 def test_unknown_ssn_and_dynamic_stub():
@@ -49,7 +46,7 @@ def test_unknown_ssn_and_dynamic_stub():
 def test_build_selection():
     db = database()
     assert select_builds(db, None) is None and select_builds(db, "  ") is None
-    assert select_builds(db, "26100") == [OLD, NEW]
+    assert select_builds(db, "65000") == [OLD, NEW]
     with pytest.raises(ValueError, match="no SSN table matches build '7601'"):
         select_builds(db, "7601")
     with pytest.raises(ValueError):
@@ -60,7 +57,7 @@ def test_build_selection():
 
 def test_min_confidence_and_base():
     db = database()
-    data = x64_stub_win10(0x18) + x64_stub_win10(0x115B)
+    data = x64_stub_win10(0x18) + x64_stub_win10(RENUMBERED_SSN)
     results = scan_syscalls(data, "x64", db, base=0x140001000, min_confidence=0.9)
     assert [(r.address, r.offset) for r in results] == [(0x140001000, 0)]
 
@@ -69,7 +66,7 @@ def test_wow64_prefers_wow64_tables_then_x64():
     db = database()
     [fallback] = scan_syscalls(wow64_stub(0x18, high=2), "x86", db)
     assert (fallback.kind, fallback.names, fallback.table_arch) == ("wow64", ["NtAllocateVirtualMemory"], "x64")
-    db.add_table("10.0.26100.9818-wow64", {0x18: "NtWow64Specific"}, arch="wow64")
+    db.add_table("10.0.65000.2-wow64", {0x18: "NtWow64Specific"}, arch="wow64")
     [preferred] = scan_syscalls(wow64_stub(0x18), "x86", db)
     assert (preferred.names, preferred.table_arch) == (["NtWow64Specific"], "wow64")
 

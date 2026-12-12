@@ -1,14 +1,16 @@
 """End-to-end tests of the plugin commands against the fake Binary Ninja API."""
 
 import functools
+from pathlib import Path
 
 import binaryninja as bn
 import pytest
 
 from syscall_resolver import plugin
 from syscall_resolver.core.errors import ParseError
-from syscall_resolver.core.ssn_table import SsnDatabase, load_default_database
-from synth import Export, build_pe, ntdll_x64, x64_stub_win10
+from syscall_resolver.core.ssn_table import SsnDatabase
+from synth import (LAB_NEW, LAB_OLD, NEW_NAME, OLD_NAME, RENUMBERED_SSN, Export, build_pe, lab_database, ntdll_x64,
+                   x64_stub_win10)
 
 BASE = 0x140001000
 PROTOTYPE = bn.Type("NTSTATUS NtAllocateVirtualMemory(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG)")
@@ -19,10 +21,10 @@ def sample_code():
     code = bytearray(b"\xcc" * 0x180)
     code[0x000:0x020] = x64_stub_win10(0x18)  # NtAllocateVirtualMemory
     code[0x040:0x04B] = bytes.fromhex("4c 8b d1 b8 50 00 00 00 41 ff e3")  # indirect: NtProtectVirtualMemory
-    code[0x080:0x08C] = bytes.fromhex("4c 8b d1 8b 05 f2 0f 00 00 0f 05 c3")  # Hell's Gate HellDescent
+    code[0x080:0x08C] = bytes.fromhex("4c 8b d1 8b 05 38 21 00 00 0f 05 c3")  # EAX loaded from memory
     code[0x0C0:0x0C0 + len(RESOLVER)] = RESOLVER
     code[0x100:0x120] = x64_stub_win10(0x777)  # no table defines this SSN
-    code[0x140:0x160] = x64_stub_win10(0x115B)  # name differs between the bundled builds
+    code[0x140:0x160] = x64_stub_win10(RENUMBERED_SSN)  # name differs between the two lab builds
     return bytes(code)
 
 
@@ -41,6 +43,12 @@ def fresh_plugin(monkeypatch):
     monkeypatch.setattr(plugin, "_SESSION_DB", SsnDatabase())
     monkeypatch.setattr(plugin, "_REGISTERED", False)
     plugin._register_settings()
+
+
+@pytest.fixture
+def lab_tables(fresh_plugin, monkeypatch):
+    """The synthetic two-build SSN database of synth.py, as if the user had loaded it in this session."""
+    monkeypatch.setattr(plugin, "_SESSION_DB", lab_database())
 
 
 def setting(name, value, resource=None):
@@ -77,10 +85,10 @@ def test_options_read_settings_per_view():
     setting("minConfidence", 0.8)
     setting("addTags", False)
     setting("databasePaths", ["a.json.gz", " "])
-    setting("build", "26100.9549", bv)
+    setting("build", "65000.1", bv)
     options = plugin.Options.from_settings(bv)
     assert (options.build, options.min_confidence, options.tags, options.database_paths) == (
-        "26100.9549", 0.8, False, ("a.json.gz",))
+        "65000.1", 0.8, False, ("a.json.gz",))
     assert plugin.Options.from_settings().build == "26100"
     setting("minConfidence", 7.0)
     assert plugin.Options.from_settings().min_confidence == 1.0
@@ -129,7 +137,7 @@ def test_options_survive_odd_setting_values(monkeypatch):
 # --------------------------------------------------------------------------- scanning
 
 
-def test_scan_binary_end_to_end():
+def test_scan_binary_end_to_end(lab_tables):
     bv = sample_view()
     task = plugin.scan_view(bv)
     assert task.completed and task.finished and task.can_cancel
@@ -139,7 +147,7 @@ def test_scan_binary_end_to_end():
     assert (found[0x40].kind, found[0x40].names) == ("indirect", ["NtProtectVirtualMemory"])
     assert (found[0x80].kind, found[0xC0].kind) == ("dynamic", "hells_gate")
     assert found[0x100].names == [] and found[0x100].confidence == pytest.approx(0.475)
-    assert found[0x140].names == ["NtDxgkGetContextQos", "NtDxgkGetNativeFenceLogDetail"]
+    assert found[0x140].names == [NEW_NAME, OLD_NAME]  # one build each: alphabetical
     summary = task.summary
     assert (summary.comments, summary.tags, summary.renamed, summary.typed, summary.kept_user_names) == (6, 6, 1, 1, 1)
     stub_function = bv.get_function_at(BASE)
@@ -152,12 +160,13 @@ def test_scan_binary_end_to_end():
     [(report_view, title, markdown, plaintext)] = bn.REPORTS
     assert report_view is bv and title == "Syscall Resolver: evil.exe"
     assert "- 6 findings (direct 3, dynamic 1, hells_gate 1, indirect 1); 3 with a resolved name" in markdown
-    assert "Build filter: none (8 builds known)" in markdown and plaintext.startswith(title)
+    assert "Build filter: none (2 builds known)" in markdown and plaintext.startswith(title)
+    assert plugin.NO_TABLES_NOTE not in markdown
     assert any(text.startswith("Syscall Resolver: evil.exe: 6 findings") for text in logs("info"))
     assert bv.undo_groups == 1
 
 
-def test_scan_respects_settings():
+def test_scan_respects_settings(lab_tables):
     bv = sample_view()
     setting("minConfidence", 0.5)
     setting("addComments", False)
@@ -171,11 +180,11 @@ def test_scan_respects_settings():
     assert len(bv.all_tags()) == 4
 
 
-def test_build_filter_and_unknown_build():
-    setting("build", "26100.9549")
+def test_build_filter_and_unknown_build(lab_tables):
+    setting("build", "65000.1")
     task = plugin.scan_view(sample_view())
     ambiguous = next(r for r in task.results if r.address == BASE + 0x140)
-    assert ambiguous.names == ["NtDxgkGetNativeFenceLogDetail"] and ambiguous.confidence == 0.95
+    assert ambiguous.names == [OLD_NAME] and ambiguous.confidence == 0.95 and ambiguous.builds == [LAB_OLD]
     setting("build", "7601")
     task = plugin.scan_view(sample_view())
     assert any("no SSN table matches build '7601'" in text for text in logs("warn"))
@@ -245,7 +254,7 @@ def test_progress_is_reported():
     assert task.progress_history[-1] == "Syscall Resolver: annotating 6 findings"
 
 
-def test_chunk_edges_do_not_duplicate_findings(monkeypatch):
+def test_chunk_edges_do_not_duplicate_findings(lab_tables, monkeypatch):
     # Large ranges are read in overlapping chunks.  Here the second chunk starts inside a stub whose
     # "mov eax, SSN" precedes "mov r10, rcx", so on its own that chunk reads the rest as a dynamic stub.
     chunk, overlap = 0x100, 0x40
@@ -261,9 +270,104 @@ def test_chunk_edges_do_not_duplicate_findings(monkeypatch):
     assert sorted(bv.comments) == [BASE + at] and sorted(bv.all_tags()) == [BASE + at]
     # minConfidence applies after the chunks are merged: the truncated duplicate (0.6) must not
     # survive in place of the real stub, whose ambiguous SSN scores 0.9 x 0.5 = 0.45.
-    code[at + 1:at + 3] = (0x115B).to_bytes(2, "little")
+    code[at + 1:at + 3] = RENUMBERED_SSN.to_bytes(2, "little")
     setting("minConfidence", 0.5)
     assert plugin.scan_view(bn.BinaryView(bytes(code), start=BASE)).results == []
+
+
+def test_resolver_cap_overflow_keeps_exact_stubs(lab_tables, monkeypatch):
+    # Regression: cheap resolver decoys made the core raise, and the whole region's stubs were dropped silently.
+    from syscall_resolver.core import stubs
+
+    monkeypatch.setattr(stubs, "MAX_RESOLVER_CANDIDATES", 3)
+    bv = bn.BinaryView(x64_stub_win10(0x18) + b"\x3d\x4c\x8b\xd1\xb8" * 4, start=BASE)
+    task = plugin.scan_view(bv)
+    assert task.completed
+    assert [(r.address, r.kind, r.names) for r in task.results] == [(BASE, "direct", ["NtAllocateVirtualMemory"])]
+    assert any(text.startswith("resolver heuristic skipped for 0x34 bytes at 0x140001000: more than 3 resolver")
+               for text in logs("warn"))
+    markdown = bn.REPORTS[-1][2]
+    assert "Not fully scanned: 1 range(s): resolver heuristic skipped" in markdown
+    assert any(text.endswith("; 1 range(s) not fully scanned") for text in logs("info"))
+
+
+def test_scan_stops_collecting_at_the_findings_cap(monkeypatch):
+    monkeypatch.setattr(plugin, "MAX_FINDINGS", 2)
+    monkeypatch.setattr(plugin.adapter, "iter_regions",
+                        functools.partial(plugin.adapter.iter_regions, chunk_size=0x40, overlap=0x20))
+    bv = bn.BinaryView(b"".join(x64_stub_win10(0x18 + i) for i in range(12)), start=BASE)
+    task = plugin.scan_view(bv)
+    assert task.completed and 2 <= len(task.results) < 12
+    reads = len(bv.reads)
+    assert reads < len(list(plugin.adapter.iter_regions(bv, [(bv.start, bv.end)])))  # stopped early
+    assert any(text.startswith("truncated: stopped after") for text in logs("warn"))
+    assert "truncated: stopped after" in bn.REPORTS[-1][2]
+
+
+def test_cancel_is_polled_after_every_region():
+    class CancelDuringFirstRegion(plugin.ScanTask):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "progress" and str(value).startswith("Syscall Resolver: scanning 0x"):
+                self.cancelled = True  # as if the user pressed Cancel while the first region is scanned
+
+    bv = bn.BinaryView(b"\x00" * (3 << 20), start=BASE)
+    task = CancelDuringFirstRegion(bv, [(bv.start, bv.end)], "x64", "t")
+    task.start()
+    assert bv.reads == [(BASE, plugin.adapter.CHUNK_SIZE)]  # the next region was never read
+    assert not task.completed and not bv.comments and not bv.all_tags() and bv.undo_groups == 0
+    assert "scan cancelled; nothing was annotated" in logs("warn")
+
+
+def test_annotation_can_be_cancelled(monkeypatch):
+    class CancelWhileAnnotating(plugin.ScanTask):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "progress" and str(value).startswith("Syscall Resolver: annotating 1/"):
+                self.cancelled = True
+
+    monkeypatch.setattr(plugin.adapter, "APPLY_BATCH", 1)
+    bv = sample_view()
+    task = CancelWhileAnnotating(bv, [(bv.start, bv.end)], "x64", "t")
+    task.start()
+    assert not task.completed and task.summary.cancelled and len(task.results) == 6
+    assert len(bv.all_tags()) == 1 and bv.undo_groups == 1 and bn.REPORTS == []
+    assert "annotation cancelled after 1 of 6 findings; one undo step reverts them" in logs("warn")
+
+
+def hooked_stub_array():
+    """6,144 32-byte stubs: isolated hooked slots, and a run of 600 hooked slots across an SSN jump of 0x100
+    where walks from both sides overlap with different numbers (those slots are rejected)."""
+    slots = 6144
+    code = bytearray()
+    for i in range(slots):
+        code += x64_stub_win10(i if i < 1900 else i + 0x100)
+    hooked = set(range(1900, 2500)) | set(range(5100, 5160, 7)) | {700, 3333, 4000}
+    for i in hooked:
+        code[i * 32:i * 32 + 5] = b"\xe9" + (0x1000).to_bytes(4, "little")
+    return bytes(code)
+
+
+def test_findings_do_not_depend_on_chunk_boundaries(monkeypatch):
+    for option in ("addComments", "addTags", "renameFunctions", "applyPrototypes", "showReport"):
+        setting(option, False)
+    code = hooked_stub_array()
+
+    def scan(pad):
+        bv = bn.BinaryView(b"\xcc" * pad + code, start=BASE)
+        task = plugin.ScanTask(bv, [(bv.start, bv.end)], "x64", "t")
+        task.start()
+        return [(r.address - BASE - pad, r.kind, r.ssn, r.confidence) for r in task.results]
+
+    single = scan(0)  # one region
+    found = {offset: (kind, ssn) for offset, kind, ssn, _confidence in single}
+    assert found[700 * 32] == ("hooked", 700) and found[1900 * 32] == ("hooked", 1900)
+    assert found[2499 * 32] == ("hooked", 2499 + 0x100) and 2000 * 32 not in found  # conflicting walks
+    assert len([k for k, _ssn in found.values() if k == "hooked"]) == 88 + 88 + 9 + 3
+    monkeypatch.setattr(plugin.adapter, "iter_regions",
+                        functools.partial(plugin.adapter.iter_regions, chunk_size=0x18000, overlap=0x10000))
+    for pad in (0, 0x800, 0x1000, 0x2345, 0x3000, 0x7FFF):
+        assert scan(pad) == single, hex(pad)
 
 
 # --------------------------------------------------------------------------- SSN tables
@@ -306,27 +410,30 @@ def test_load_table_from_dll_and_database_files(tmp_path):
     dll = tmp_path / "ntdll.dll"
     dll.write_bytes(custom_ntdll().data)
     bn.queue_response("get_open_filename_input", str(dll))
-    description = plugin.load_table_command(None)
+    task = plugin.load_table_command(None)
+    assert task.can_cancel and task.finished
+    description = task.description
     assert description.startswith("ntdll.dll 10.0.65000.1: 3 SSNs as build 10.0.65000.1-x64 (x64 numbering")
     other = SsnDatabase()
     other.add_table("lab-build-x64", {5: "NtLabOnly"}, source="lab")
     db_file = tmp_path / "lab.json.gz"
-    other.save(db_file)
+    db_file.write_bytes(other.to_gzip_bytes())
     bn.queue_response("get_open_filename_input", str(db_file))
-    assert plugin.load_table_command(None) == "lab.json.gz: 1 builds, 1 SSNs"
+    assert plugin.load_table_command(None).description == "lab.json.gz: 1 builds, 1 SSNs"
     assert plugin.session_database().builds() == ["10.0.65000.1-x64", "lab-build-x64"]
     assert plugin.load_table_command(None) is None  # dialog cancelled
+    assert [p.split(" ")[2] for p in task.progress_history[1:]] == ["reading", "parsing", "merging"]
 
 
 def test_load_table_errors(tmp_path, monkeypatch):
     junk = tmp_path / "junk.bin"
     junk.write_bytes(b"\x00" * 64)
     bn.queue_response("get_open_filename_input", str(junk))
-    assert plugin.load_table_command(None) is None
+    assert plugin.load_table_command(None).description is None
     assert any(text.startswith(f"cannot load {junk}") for text in logs("error")) and bn.MESSAGES == []
     bn.STATE["ui"] = True
     bn.queue_response("get_open_filename_input", str(tmp_path / "missing.dll"))
-    assert plugin.load_table_command(None) is None
+    assert plugin.load_table_command(None).description is None
     assert bn.MESSAGES and bn.MESSAGES[-1][3] == bn.MessageBoxIcon.ErrorIcon
     big = tmp_path / "big.dll"
     big.write_bytes(b"MZ" + b"\x00" * 100)
@@ -390,23 +497,93 @@ def test_session_snapshots_are_thread_safe():
 def test_export_and_show_database(tmp_path):
     plugin._add_session_table("lab-build-x64", {5: "NtLabOnly"}, arch="x64", source="")
     bn.queue_response("get_save_filename_input", str(tmp_path / "export"))
-    path = plugin.export_database_command(None)
+    task = plugin.export_database_command(None)
+    assert task.can_cancel and task.finished
+    path = task.path
     assert path == str(tmp_path / "export") + ".json.gz"
-    exported = SsnDatabase.load(path)
-    assert "lab-build-x64" in exported and set(load_default_database()) <= set(exported)
+    exported = SsnDatabase.from_bytes(Path(path).read_bytes())
+    assert exported == plugin.session_database() and exported.builds() == ["lab-build-x64"]
     bn.queue_response("get_save_filename_input", str(tmp_path / "plain.json"))
-    assert plugin.export_database_command(None).endswith("plain.json")
+    assert plugin.export_database_command(None).path.endswith("plain.json")
     assert plugin.export_database_command(None) is None
     bv = sample_view()
-    text = plugin.show_database_command(bv)
+    show = plugin.show_database_command(bv)
+    assert show.can_cancel
+    text = show.text
     assert text.startswith("# SSN database") and "| lab-build-x64 | x64 | 1 | - |" in text
     assert bn.REPORTS[-1][:2] == (bv, "Syscall Resolver: SSN database")
+
+
+def test_export_file_name_checks_ignore_case(tmp_path):
+    bn.queue_response("get_save_filename_input", str(tmp_path / "DB.JSON"))
+    assert plugin.export_database_command(None).path == str(tmp_path / "DB.JSON")
+    assert (tmp_path / "DB.JSON").read_bytes()[:1] == b"{"  # plain JSON
+    bn.queue_response("get_save_filename_input", str(tmp_path / "db.GZ"))
+    assert plugin.export_database_command(None).path == str(tmp_path / "db.GZ")
+    assert (tmp_path / "db.GZ").read_bytes()[:2] == b"\x1f\x8b"  # gzip
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["DB.JSON", "db.GZ"]
+
+
+def test_failed_export_keeps_the_existing_file(tmp_path, monkeypatch):
+    target = tmp_path / "db.json.gz"
+    target.write_bytes(b"previous export")
+
+    def broken(self):
+        raise ValueError("serializer exploded")
+
+    monkeypatch.setattr(SsnDatabase, "to_gzip_bytes", broken)
+    bn.queue_response("get_save_filename_input", str(target))
+    task = plugin.export_database_command(None)
+    assert task.path is None and target.read_bytes() == b"previous export"
+    assert any(text.startswith(f"cannot export the SSN database to {target}: serializer exploded")
+               for text in logs("error"))
+
+
+def test_command_tasks_can_be_cancelled(tmp_path):
+    other = SsnDatabase()
+    other.add_table("lab-build-x64", {5: "NtLabOnly"})
+    db_file = tmp_path / "lab.json"
+    db_file.write_bytes(other.to_json_bytes())
+    load = plugin.LoadTableTask(str(db_file))
+    assert load.can_cancel
+    load.cancelled = True
+    load.start()
+    assert load.description is None and plugin.session_database().builds() == []
+    export = plugin.ExportDatabaseTask(None, str(tmp_path / "out.json"))
+    export.cancelled = True
+    export.start()
+    assert export.path is None and not (tmp_path / "out.json").exists()
+    show = plugin.ShowDatabaseTask(None)
+    show.cancelled = True
+    show.start()
+    assert show.text is None and bn.REPORTS == []
+    assert len([t for t in logs("warn") if "cancelled; nothing was changed" in t]) == 3
+    build = plugin.BuildTableTask(bn.BinaryView(custom_ntdll().data, start=0))
+    assert build.can_cancel
+    build.cancelled = True
+    build.start()
+    assert build.table is None and plugin.session_database().builds() == []
+
+
+def test_failed_database_load_leaves_the_session_unchanged(tmp_path):
+    plugin._add_session_table("b-x64", {1: "NtB"}, arch="wow64", source="")
+    before = plugin.session_database().builds()
+    other = SsnDatabase()
+    other.add_table("a-x64", {1: "NtA"})  # merged first
+    other.add_table("b-x64", {2: "NtC"})  # then rejected: "b-x64" is already a wow64 build
+    db_file = tmp_path / "two.json"
+    db_file.write_bytes(other.to_json_bytes())
+    bn.queue_response("get_open_filename_input", str(db_file))
+    assert plugin.load_table_command(None).description is None  # the error is reported
+    assert any(text.startswith(f"cannot load {db_file}") and "already registered with arch 'wow64'" in text
+               for text in logs("error"))
+    assert plugin.session_database().builds() == before == ["b-x64"]
 
 
 def test_database_paths_setting(tmp_path):
     extra = SsnDatabase()
     extra.add_table("extra-build-x64", {0x777: "NtFromExtraFile"})
-    extra.save(tmp_path / "extra.json")
+    (tmp_path / "extra.json").write_bytes(extra.to_json_bytes())
     setting("databasePaths", [str(tmp_path / "extra.json"), str(tmp_path / "missing.json.gz")])
     task = plugin.scan_view(sample_view())
     assert next(r for r in task.results if r.address == BASE + 0x100).names == ["NtFromExtraFile"]
@@ -415,27 +592,43 @@ def test_database_paths_setting(tmp_path):
 
 def test_builds_that_cannot_be_merged_are_skipped(tmp_path):
     # Regression: one build id reused with another numbering made every scan and database command fail.
+    (tmp_path / "lab.json").write_bytes(lab_database().to_json_bytes())
     extra = SsnDatabase()
-    extra.add_table("10.0.26100.9818-x64", {0x777: "NtMislabelled"}, arch="wow64")
+    extra.add_table(LAB_NEW, {0x777: "NtMislabelled"}, arch="wow64")
     extra.add_table("extra-build-x64", {0x777: "NtFromExtraFile"})
-    extra.save(tmp_path / "extra.json")
-    setting("databasePaths", [str(tmp_path / "extra.json")])
-    plugin._add_session_table("10.0.26100.9549-x64", {0x778: "NtSessionOnly"}, arch="x86", source="")
+    (tmp_path / "extra.json").write_bytes(extra.to_json_bytes())
+    setting("databasePaths", [str(tmp_path / "lab.json"), str(tmp_path / "extra.json")])
+    plugin._add_session_table(LAB_OLD, {0x778: "NtSessionOnly"}, arch="x86", source="")
     task = plugin.scan_view(sample_view())
     assert task.completed and len(task.results) == 6
     assert next(r for r in task.results if r.address == BASE + 0x100).names == ["NtFromExtraFile"]
     warnings = logs("warn")
-    assert any(text.startswith("skipping build 10.0.26100.9818-x64 from ") and "extra.json" in text
+    assert any(text.startswith(f"skipping build {LAB_NEW} from ") and "extra.json" in text
                and "already registered with arch 'x64'" in text for text in warnings)
-    assert any(text.startswith("skipping build 10.0.26100.9549-x64 from this session") for text in warnings)
+    assert any(text.startswith(f"skipping build {LAB_OLD} from this session") for text in warnings)
     database = plugin.current_database(plugin.Options.from_settings())
-    assert database.info("10.0.26100.9818-x64").arch == "x64" and "extra-build-x64" in database
-    assert plugin.show_database_command(None).startswith("# SSN database")
+    assert database.info(LAB_NEW).arch == "x64" and "extra-build-x64" in database
+    assert plugin.show_database_command(None).text.startswith("# SSN database")
+
+
+def test_without_ssn_tables_findings_are_unnamed_and_the_report_says_how_to_add_tables(tmp_path):
+    # No SSN table ships with the plugin: until the user adds one, SSNs are reported without names.
+    assert len(plugin.current_database()) == 0
+    task = plugin.scan_view(sample_view())
+    assert task.completed and len(task.results) == 6 and all(r.names == [] for r in task.results)
+    assert next(r for r in task.results if r.address == BASE).confidence == pytest.approx(0.95 * 0.5)
+    markdown = bn.REPORTS[-1][2]
+    assert "Build filter: none (0 builds known)" in markdown and plugin.NO_TABLES_NOTE in markdown
+    assert "Load SSN Table From File..." in plugin.NO_TABLES_NOTE and plugin.NO_TABLES_NOTE in logs("info")
+    bn.queue_response("get_save_filename_input", str(tmp_path / "empty.json"))
+    exported = plugin.export_database_command(None).path
+    assert SsnDatabase.from_bytes(Path(exported).read_bytes()) == SsnDatabase()
+    assert plugin.show_database_command(None).text.split() == "# SSN database 0 builds, 0 entries.".split()
 
 
 def test_export_dialog_gets_a_file_filter(tmp_path):
     bn.queue_response("get_save_filename_input", str(tmp_path / "db"))
-    assert plugin.export_database_command(None) == str(tmp_path / "db") + ".json.gz"
+    assert plugin.export_database_command(None).path == str(tmp_path / "db") + ".json.gz"
     [(_function, (_prompt, ext, default_name))] = [p for p in bn.PROMPTS if p[0] == "get_save_filename_input"]
     # Binary Ninja passes this to a Qt file dialog: a bare "json.gz" would only match a file of that name.
     assert ext == plugin.EXPORT_FILTER == "SSN database (*.json.gz *.json)"

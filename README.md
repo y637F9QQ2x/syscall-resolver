@@ -2,9 +2,18 @@
 
 A Binary Ninja plugin that finds Windows system-call stubs in x64 and x86 code
 (direct and indirect syscalls, hooked ntdll stubs, Hell's Gate-style SSN
-resolvers) and names them with per-build SSN (system service number) tables.
+resolvers) and names them with per-build SSN (system service number) tables
+that it builds from the ntdll.dll and win32u.dll files you give it.
 
 Everything below is implemented and covered by the test suite in `tests/`.
+
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`) once it
+is listed there, or copy (or clone) this repository into the Binary Ninja
+user plugin directory (`Plugins > Open Plugin Folder...`) and restart Binary
+Ninja. It needs Binary Ninja build 10601 or later with Python 3 and no other
+packages.
 
 ## What it detects
 
@@ -20,32 +29,38 @@ Everything below is implemented and covered by the test suite in `tests/`.
 | `wow64` | x86 | `mov eax, imm32; mov edx, imm32; call edx` (Windows 10/11 WoW64 ntdll) or `call dword ptr fs:[0C0h]` | low 16 bits of the immediate |
 
 For `direct`, `indirect`, `sysenter` and `int2e` the immediate must have its
-upper 16 bits clear. The byte sequences used as test vectors were copied from
-Windows 11 24H2 ntdll.dll, win32u.dll and their WoW64 counterparts; ordinary
-code such as `mov r10, rcx; mov eax, 1` in kernel32.dll is a regression test.
+upper 16 bits clear. The test vectors are assembled in `tests/synth.py` from
+the documented x86/x64 instruction encodings, in the stub layouts that Windows
+uses; no bytes are taken from Windows files. Ordinary code such as
+`mov r10, rcx; mov eax, 1` is a regression test.
 
 ## Naming
 
-Each finding gets the names its SSN has in the selected tables. Tables use one
-of three numberings: `x64`, `wow64` (WoW64 numbers are the x64 numbers plus
-WoW64-only services such as `NtWow64ReadVirtualMemory64`; x64 tables are the
-fallback for `wow64` stubs) and `x86` (native 32-bit Windows).
+Each finding gets the names its SSN has in the SSN tables you added. Tables
+use one of three numberings: `x64`, `wow64` (WoW64 numbers are the x64 numbers
+plus WoW64-only services such as `NtWow64ReadVirtualMemory64`; x64 tables are
+the fallback for `wow64` stubs) and `x86` (native 32-bit Windows).
 
-**Bundled tables** (`syscall_resolver/data/ssn_default.json.gz`, see
-`syscall_resolver/data/PROVENANCE.md`) cover Windows 11 24H2 file versions
-10.0.26100.9549, .9711, .9818 and .9974, in `x64` and `wow64` numbering, from
-ntdll.dll and win32u.dll. They show why the build matters: win32u.dll .9818
-inserts three services and renumbers 1151 win32k SSNs.
+**No table is bundled.** SSNs change between Windows builds, sometimes between
+monthly updates of one version, and the plugin does not redistribute data
+taken from Windows files. Add the tables you need from your own files:
 
-**Your own tables:** open an ntdll.dll or win32u.dll of any version and run
-*Build SSN Table From This View*, or use *Load SSN Table From File...*. SSNs are
-read from the `mov eax, SSN` of every exported `Nt*`/`Zw*` stub; for ntdll the
-address order of the `Zw*` exports is used as a cross-check and to fill numbers
-whose user-mode stub is not a system call (`NtQuerySystemTime` on x64). The
-table is identified by the DLL's file version, e.g. `10.0.26100.9818-x64`.
-Tables added this way live for the session; *Export SSN Database...* saves
-everything to a `.json.gz` file that the `databasePaths` setting can load
-again.
+- Open an ntdll.dll or win32u.dll of the targeted version and run *Build SSN
+  Table From This View*, or pick such a file with *Load SSN Table From
+  File...* (`System32` files give x64 numbering, `SysWOW64` files WoW64
+  numbering). SSNs are read from the `mov eax, SSN` of every exported
+  `Nt*`/`Zw*` stub; for ntdll the address order of the `Zw*` exports is used as
+  a cross-check and to fill numbers whose user-mode stub is not a system call
+  (`NtQuerySystemTime` on x64). The table is identified by the DLL's file
+  version, e.g. `10.0.26100.9818-x64`.
+- Tables added this way live for the session. *Export SSN Database...* saves
+  them to a `.json.gz` file; list such files in the `databasePaths` setting to
+  merge them before every scan, or add one with *Load SSN Table From File...*.
+  `tools/build_ssn_database.py` writes the same file format from DLL files
+  outside Binary Ninja.
+
+Until a table is added, findings are reported with their SSN but without a
+name, and the scan report says how to add a table.
 
 **Confidence** is the pattern score of the stub (0.6 to 0.95) multiplied by
 the share of the selected builds that agree on the first name. An SSN that no
@@ -76,37 +91,50 @@ Under **Plugins > Syscall Resolver**:
 
 | Command | Effect |
 |---|---|
-| Scan Binary | Scan the executable segments of the view (all readable segments if none is executable; the whole view for raw data). If the view has no architecture you are asked for x64 or x86. Runs as a cancellable background task and ends with a Markdown report. |
+| Scan Binary | Scan the executable segments of the view (all readable segments if none is executable; the whole view for raw data). If the view has no architecture you are asked for x64 or x86. The view is read in 1 MiB regions, and the report lists any region that could not be fully scanned. |
 | Scan Current Function | Scan only the bytes of the current function. |
 | Build SSN Table From This View | Add the table of the open ntdll.dll / win32u.dll (read from the file bytes) to the session. |
-| Load SSN Table From File... | Add an ntdll.dll / win32u.dll file or an SSN database file to the session. |
-| Export SSN Database... | Save the bundled, configured and session tables as one `.json.gz` database. |
+| Load SSN Table From File... | Add an ntdll.dll / win32u.dll file or an SSN database file to the session. A database file is added completely or, if one of its builds conflicts with the session, not at all. |
+| Export SSN Database... | Save the tables of the configured database files and of this session as one database: gzip-compressed JSON unless the file name ends in `.json`. |
 | Show SSN Database | Report the known builds and the SSNs whose names differ between builds. |
+
+Every command except the file dialogs runs as a cancellable background task
+with progress in the status bar. A scan can also be cancelled while it
+annotates; the annotations made so far form one undo step. An export is
+written to a new, uniquely named temporary file next to the target and then
+renamed over it, so the target is only ever replaced by a complete file. The
+plugin never deletes files: if writing fails, the error names the unfinished
+temporary file, which may remain.
 
 ## Settings
 
 Group *Syscall Resolver* (`syscall_resolver.*`):
 
-| Key | Default | Meaning |
-|---|---|---|
-| `build` | empty | Restrict naming to matching builds: an exact id (`10.0.26100.9818-x64`), a version (`10.0.26100.9818`), a build number (`26100`) or `build.revision` (`26100.9818`). An unknown value is reported and ignored. |
-| `minConfidence` | 0.0 | Drop findings below this confidence. |
-| `executableOnly` | true | Scan executable segments only. |
-| `addComments`, `addTags` | true | Write comments / tags. |
-| `renameFunctions`, `applyPrototypes` | true | Rename `sub_...` stub functions / apply `ntdll.dll` prototypes. |
-| `showReport` | true | Show the Markdown report after a scan. |
-| `databasePaths` | empty | Extra `.json` / `.json.gz` SSN databases merged before each scan. |
+| Key | Title | Default | Meaning |
+|---|---|---|---|
+| `build` | Windows build | empty | Restrict naming to matching builds: an exact id (`10.0.26100.9818-x64`), a version (`10.0.26100.9818`), a build number (`26100`) or `build.revision` (`26100.9818`). An unknown value is reported and ignored. |
+| `minConfidence` | Minimum confidence | 0.0 | Drop findings below this confidence. |
+| `executableOnly` | Scan executable segments only | true | Scan executable segments only. |
+| `addComments` | Add comments | true | Write comments. |
+| `addTags` | Add tags | true | Write tags. |
+| `renameFunctions` | Rename stub functions | true | Rename `sub_...` stub functions. |
+| `applyPrototypes` | Apply Nt* prototypes | true | Apply `ntdll.dll` prototypes. |
+| `showReport` | Show report | true | Show the Markdown report after a scan. |
+| `databasePaths` | Extra SSN databases | empty | Extra `.json` / `.json.gz` SSN databases merged before each scan. |
 
 ## Limitations
 
+- No SSN table is bundled: names come only from the ntdll.dll / win32u.dll
+  files and database files you add (see Naming). Until then, findings carry
+  their SSN but no name.
 - Detection works on byte patterns; there is no data-flow analysis. SSNs that
   are computed at run time (`dynamic`, `hells_gate`) are reported without a
   number or name.
 - A name is only as good as the table: an SSN hard-coded for another Windows
-  version can belong to a different function in the bundled builds. Load the
-  ntdll.dll / win32u.dll of the targeted version and set `build`.
-- No tables for native 32-bit Windows are bundled; `sysenter`/`int2e` stubs are
-  named only after you load a 32-bit ntdll.dll.
+  version can belong to a different function in the builds you loaded. Load
+  the ntdll.dll / win32u.dll of the targeted version and set `build`.
+- `sysenter`/`int2e` stubs (native 32-bit Windows) are named only after you
+  load a native 32-bit ntdll.dll.
 - Hooked-stub recovery needs at least three clean stubs in a regular array.
 - The resolver heuristic targets the code shapes that common compilers emit
   for Hell's Gate-like loops; obfuscated resolvers can be missed.
@@ -121,25 +149,104 @@ Group *Syscall Resolver* (`syscall_resolver.*`):
 
 The plugin makes no network connections and collects no telemetry.
 
+## Prior art
+
+This plugin builds on public research by others, and we are grateful to
+everyone named here. The code shapes its detectors look for, and the ways it
+derives SSN tables, were described and published by these people and
+projects; this plugin is only a small, partial helper that recognizes some of
+those documented patterns inside Binary Ninja.
+
+Techniques whose code shapes the detectors recognize:
+
+- [Hell's Gate](https://github.com/am0nsec/HellsGate) by Paul Laîné
+  (@am0nsec) and smelly__vx (@RtlMateusz) reads a stub's SSN at run time; its
+  shapes are what the `hells_gate` and `dynamic` findings describe. The
+  repository states no license.
+- [Halo's Gate](https://blog.sektor7.net/#!res/2021/halosgate.md), described
+  by reenz0h (SEKTOR7), takes the SSN of a hooked stub from its unhooked
+  neighbours; `hooked` findings rest on this idea.
+- [Tartarus' Gate](https://github.com/trickster0/TartarusGate) by trickster0
+  extends it to more hooking styles. The repository states no license.
+- [SysWhispers2](https://github.com/jthuraisamy/SysWhispers2) by @Jackson_T
+  and @modexpblog and [SysWhispers3](https://github.com/klezVirus/SysWhispers3)
+  by klezVirus (both Apache License 2.0) generate direct and indirect
+  system-call stubs.
+
+Ways of deriving SSN tables:
+
+- Sorting the `Zw*` exports by address, popularized by @modexpblog and
+  described in MDSec's post
+  [Bypassing User-Mode Hooks and Direct Invocation of System Calls for Red Teams](https://www.mdsec.co.uk/2020/12/bypassing-user-mode-hooks-and-direct-invocation-of-system-calls-for-red-teams/),
+  and implemented in [FreshyCalls](https://github.com/crummie5/FreshyCalls) by
+  crummie5 (Mozilla Public License 2.0). This plugin uses it as a cross-check.
+- Per-build system-call tables: [windows-syscalls](https://github.com/j00ru/windows-syscalls)
+  by Mateusz "j00ru" Jurczyk (no license stated) and
+  [SyscallTables](https://github.com/hfiref0x/SyscallTables) by hfiref0x
+  (BSD 2-Clause License). SyscallDumper in
+  [AtomicSyscall](https://github.com/daem0nc0re/AtomicSyscall) by daem0nc0re
+  (BSD 3-Clause License) dumps such tables from ntdll.dll and win32u.dll.
+
+Related analysis tools, each of which does much more in its own field:
+
+- [NtRays](https://github.com/can1357/NtRays) by can1357 (BSD 3-Clause
+  License), a Hex-Rays plugin that, among much else, lifts `syscall`
+  instructions with `Nt*` signatures.
+- The DirectSystemCalls plugin of
+  [Volatility 3](https://github.com/volatilityfoundation/volatility3) by the
+  Volatility Foundation (Volatility Software License 1.0) finds direct system
+  calls in process memory.
+- [Syscaller](https://github.com/carstein/Syscaller) by carstein (no license
+  stated) annotates system calls with their arguments in Binary Ninja.
+- A [Binary Ninja script](https://gist.github.com/h4z31/67ec286fbb05fb7553ff0e453afbeca3)
+  by h4z31 (no license stated) maps the SSNs of the `Zw*` functions of the
+  local ntdll.dll.
+
+No code from these projects is used; this implementation follows the public
+descriptions of these techniques and the x86/x64 instruction encodings
+documented in the Intel Software Developer's Manual, and it builds SSN tables
+only from files the user provides. This plugin is not affiliated with or
+endorsed by any of these projects or their authors, and any mistakes in it are
+ours alone.
+
 ## Development
 
 ```
-python -m pytest tests/ -v
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
-Requires only `pytest` (Python 3.10 to 3.13; the core is standard library
-only). Tests that read the real `ntdll.dll`, `win32u.dll` (System32 and
-SysWOW64), `kernel32.dll`, `kernelbase.dll` and `user32.dll` run only where
-those files exist. With `SYSCALL_RESOLVER_SURVEY=1` an extra test scans every
-PE file in System32 and fails if any `hooked`, `dynamic`, `hells_gate` or
-`indirect` finding appears; on Windows 11 24H2 (10.0.26100.9818) it passes over
-the 4310 x64/x86 PE files there. `tools/gen_default_table.py` regenerates the bundled database from
-DLL files (see `PROVENANCE.md`).
+Python 3.10 to 3.13 are supported and the core is standard library only. The
+tests replace Binary Ninja with an offline fake of its Python API
+(`tests/fake_binaryninja`), so no Binary Ninja installation is needed. The
+last command fails when the line and branch coverage of
+`syscall_resolver/core/` is below 90%. All test data is synthetic
+(`tests/synth.py`). `tools/build_ssn_database.py` writes an SSN database file
+from DLL files you supply; it is not used at run time.
 
-Layout: `syscall_resolver/core/` holds all logic and does not import
-`binaryninja`; `bn_adapter.py` converts between Binary Ninja objects and core
-results; `plugin.py` registers the commands and settings.
+Machine-dependent tests are skipped unless they are enabled:
+
+| Environment variable | Effect |
+|---|---|
+| `SYSCALL_RESOLVER_REAL_BINARIES=1` | Also test against the real `ntdll.dll`, `win32u.dll` (System32 and SysWOW64), `kernel32.dll`, `kernelbase.dll` and `user32.dll` of the machine (Windows). The files are only read in place. |
+| `SYSCALL_RESOLVER_SURVEY=1` | Scan every PE file in System32 and fail if any `hooked`, `dynamic`, `hells_gate` or `indirect` finding appears (slow). On Windows 11 24H2 (10.0.26100.9818) it passes over the 4310 x64/x86 PE files there. |
+| `SYSCALL_RESOLVER_PERF=1` | Also apply the tight wall-clock bounds of the performance tests. Without it those tests only catch algorithmic regressions. |
+| `BN_PYTHON_API=<dir>` | The directory that contains Binary Ninja's `binaryninja` Python package, for the test that compares the fake API with the real one. Without it the usual installation directories are tried, and the test is skipped when none is found. |
+
+Layout: `syscall_resolver/core/` holds all logic, does not import
+`binaryninja` and does no file I/O; `bn_adapter.py` converts between Binary
+Ninja objects and core results and reads and writes files; `plugin.py`
+registers the commands and settings.
 
 ## License
 
-MIT, see `LICENSE`.
+Third-party notices: `.github/workflows/release.yml` is the release workflow
+of [Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT
+License), copied unmodified as that repository invites. The test stand-in
+`tests/fake_binaryninja` mirrors names, signatures and enumeration values of
+the [Binary Ninja Python API](https://github.com/Vector35/binaryninja-api)
+(MIT License); its implementation is written for these tests. The repository
+contains no files or data taken from Windows.
+
+MIT, see [LICENSE](LICENSE).

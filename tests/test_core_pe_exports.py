@@ -4,7 +4,7 @@ import pytest
 
 from syscall_resolver.core import pe_exports as P
 from syscall_resolver.core.errors import ParseError
-from synth import Export, build_pe, u32, x64_stub_win10, x86_native_stub
+from synth import Export, build_pe, u32, version_resource, x64_stub_win10, x86_native_stub
 
 
 def sample(**kwargs):
@@ -151,6 +151,51 @@ def test_find_file_version_falls_back_to_whole_file_when_resource_unmapped():
     rsrc_dir = pe.field_offsets["export_dir_rva"] + 16  # data directory 2
     data = patch(pe.data, rsrc_dir, 0x7FFF0000)
     assert P.find_file_version(data, P.parse_pe_image(data)) == "10.0.26100.9818"
+
+
+def test_find_file_version_examines_a_bounded_number_of_signatures():
+    import time
+
+    decoy = b"\xbd\x04\xef\xfe" + b"\x00" * 12  # a signature without the VS_VERSION_INFO key in front
+    block = version_resource((10, 0, 26100, 9818))
+    assert P.find_file_version(decoy * 10 + block) == "10.0.26100.9818"
+    assert P.find_file_version(decoy * (P.MAX_VERSION_CANDIDATES - 1) + block) == "10.0.26100.9818"
+    started = time.perf_counter()
+    assert P.find_file_version(decoy * 5000 + block) is None  # gave up after MAX_VERSION_CANDIDATES hits
+    assert time.perf_counter() - started < 30
+
+
+def _shared_name_pe(count):
+    """A PE with ``count`` named exports; every name pointer still points to its own string."""
+    long_name = "A" * P.MAX_NAME_LENGTH
+    exports = [Export(long_name, code=b"\xc3")] + [Export(f"B{i:05d}", alias_of=long_name) for i in range(count - 1)]
+    pe = build_pe(exports)
+    names = _table(pe, "exp_names")
+    first = int.from_bytes(pe.data[names:names + 4], "little")  # "AAAA..." sorts first
+    return pe, names, first
+
+
+def test_repeated_name_pointers_are_decoded_once():
+    pe, names, first = _shared_name_pe(4096)
+    data = bytearray(pe.data)
+    for i in range(4096):
+        data[names + 4 * i:names + 4 * i + 4] = u32(first)
+    offset = P.parse_pe_image(bytes(data)).rva_to_offset(first)
+    data[offset:offset + P.MAX_NAME_LENGTH] = b"\xff" * P.MAX_NAME_LENGTH  # decodes to 4096 U+FFFD
+    exports = P.parse_pe_exports(bytes(data))
+    assert len(exports) == 4096 and exports[0].name == "�" * P.MAX_NAME_LENGTH
+    assert all(export.name is exports[0].name for export in exports)  # one string object, not 4096 copies
+
+
+def test_export_name_characters_are_capped(monkeypatch):
+    pe, names, first = _shared_name_pe(64)
+    data = bytearray(pe.data)
+    for i in range(64):  # distinct pointers into one long run: memoization alone does not help
+        data[names + 4 * i:names + 4 * i + 4] = u32(first + i)
+    assert len(P.parse_pe_exports(bytes(data))) == 64
+    monkeypatch.setattr(P, "MAX_EXPORT_NAME_CHARS", 10_000)
+    with pytest.raises(ParseError, match="export names exceed"):
+        P.parse_pe_exports(bytes(data))
 
 
 # --------------------------------------------------------------------------- malformed input

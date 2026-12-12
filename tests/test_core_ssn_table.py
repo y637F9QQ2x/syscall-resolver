@@ -1,4 +1,4 @@
-"""Tests for core.ssn_table: building, merging, lookups, storage and the bundled database."""
+"""Tests for core.ssn_table: building, merging, lookups and serialization (no table is bundled)."""
 
 import gzip
 import json
@@ -178,7 +178,9 @@ def test_copy_is_independent_and_counts():
 # --------------------------------------------------------------------------- serialization
 
 
-def test_round_trips(tmp_path):
+def test_round_trips():
+    # Writing and reading files is the adapter's job (core does no file I/O): see test_adapter's
+    # test_database_files_round_trip_through_the_file_helpers.
     db = db3()
     assert T.SsnDatabase.from_dict(db.to_dict()) == db
     assert T.SsnDatabase.from_json_bytes(db.to_json_bytes()) == db
@@ -186,13 +188,13 @@ def test_round_trips(tmp_path):
     assert T.SsnDatabase.from_bytes(db.to_gzip_bytes()) == db
     assert T.SsnDatabase.from_bytes(bytearray(db.to_json_bytes())) == db
     assert db.to_gzip_bytes() == db3().to_gzip_bytes()  # deterministic output
-    for name in ("db.json", "db.json.gz"):
-        db.save(tmp_path / name)
-        loaded = T.SsnDatabase.load(tmp_path / name)
+    assert db.to_gzip_bytes()[:2] == b"\x1f\x8b"
+    assert json.loads(db.to_json_bytes())["format"] == T.FORMAT_NAME
+    for blob in (db.to_json_bytes(), db.to_gzip_bytes()):
+        loaded = T.SsnDatabase.from_bytes(blob)
         assert loaded == db and loaded.info("10.0.26100.1-wow64").arch == "wow64"
         assert loaded.info(B1).source == "ntdll.dll"
-    assert (tmp_path / "db.json.gz").read_bytes()[:2] == b"\x1f\x8b"
-    assert json.loads((tmp_path / "db.json").read_bytes())["format"] == T.FORMAT_NAME
+    assert not hasattr(T.SsnDatabase, "save") and not hasattr(T.SsnDatabase, "load")
 
 
 def _doc(**builds):
@@ -251,12 +253,50 @@ def test_gzip_errors_and_caps(monkeypatch):
         T.SsnDatabase.from_json_bytes(b" " * 2000)
 
 
-def test_load_size_cap(tmp_path, monkeypatch):
-    path = tmp_path / "big.json"
-    path.write_bytes(b" " * 100)
-    monkeypatch.setattr(T, "MAX_DB_BYTES", 10)
-    with pytest.raises(ParseError, match="larger"):
-        T.SsnDatabase.load(path)
+def test_gzip_members_padding_and_trailing_data():
+    db = db3()
+    text = db.to_json_bytes()
+    split = gzip.compress(text[:100], mtime=0) + gzip.compress(text[100:], mtime=0)
+    assert T.SsnDatabase.from_bytes(split) == db  # gzip(1) also concatenates members
+    assert T.SsnDatabase.from_bytes(db.to_gzip_bytes() + b"\x00" * 32) == db  # zero padding is ignored
+    for trailing in (b"garbage", b"\x00\x00\x01", b"\x1f"):
+        with pytest.raises(ParseError, match="invalid gzip data"):
+            T.SsnDatabase.from_bytes(db.to_gzip_bytes() + trailing)
+    with pytest.raises(ParseError, match="not a gzip stream"):
+        T._gunzip_capped(b"plain", 100)
+
+
+def test_gzip_member_count_is_capped():
+    import time
+
+    empty = gzip.compress(b"", mtime=0)
+    with pytest.raises(ParseError):  # 64 empty members are accepted as gzip but are no JSON document
+        T.SsnDatabase.from_bytes(empty * T.MAX_GZIP_MEMBERS)
+    assert T._gunzip_capped(empty * T.MAX_GZIP_MEMBERS, 10) == b""
+    started = time.perf_counter()
+    with pytest.raises(ParseError, match="gzip members"):
+        T.SsnDatabase.from_bytes(empty * (T.MAX_GZIP_MEMBERS + 1))
+    with pytest.raises(ParseError, match="gzip members"):
+        T.SsnDatabase.from_bytes(empty * 50_000)  # about 1 MiB: rejected after 65 members, not after all
+    assert time.perf_counter() - started < 30
+
+
+def test_json_container_density_is_capped():
+    import time
+
+    bomb = gzip.compress(b"[" + b"{}," * 3_000_000 + b"{}]")  # a few KiB that would build 3M objects
+    assert len(bomb) < 64 * 1024
+    started = time.perf_counter()
+    with pytest.raises(ParseError, match="objects/arrays"):
+        T.SsnDatabase.from_bytes(bomb)
+    assert time.perf_counter() - started < 30
+    assert T.MAX_JSON_CONTAINERS == 2 * T.MAX_BUILDS + 2 + T.MAX_BUILDS * 512
+    # Raw braces can only come from 'source' strings: the largest ones still load.
+    braces = T.SsnDatabase()
+    for i in range(4):
+        braces.add_table(f"10.0.{i}.1-x64", {i: "NtA"}, source="{" * 512)
+    for blob in (braces.to_json_bytes(), braces.to_gzip_bytes()):
+        assert T.SsnDatabase.from_bytes(blob) == braces
 
 
 # --------------------------------------------------------------------------- merge_tables
@@ -283,42 +323,14 @@ def test_merge_tables_conflicts_and_ambiguities():
     assert merged.ambiguities() == {1: {"NtB": (B1,), "NtC": (B2,)}}
 
 
-# --------------------------------------------------------------------------- bundled database (known answers)
-
-BUNDLED_VERSIONS = ("10.0.26100.9549", "10.0.26100.9711", "10.0.26100.9818", "10.0.26100.9974")
+# --------------------------------------------------------------------------- no bundled database
 
 
-def test_bundled_database_contents():
-    db = T.load_default_database()
-    assert db.builds("x64") == [f"{v}-x64" for v in BUNDLED_VERSIONS]
-    assert db.builds("wow64") == [f"{v}-wow64" for v in BUNDLED_VERSIONS]
-    assert db.builds("x86") == []
-    for build in db.builds("x64"):
-        table = db[build]
-        # Known answers taken from the ntdll.dll / win32u.dll files listed in data/PROVENANCE.md.
-        assert table[0x18] == "NtAllocateVirtualMemory"
-        assert table[0x0F] == "NtClose"
-        assert table[0x50] == "NtProtectVirtualMemory"
-        assert table[0x5A] == "NtQuerySystemTime"  # filled from the sorted Zw* order (jmp stub in user mode)
-        assert table[0x1004] == "NtUserGetMessage"
-        assert db.info(build).source == "ntdll.dll+win32u.dll"
-        assert len([s for s in table if s < 0x1000]) == 490
-    assert db.ssns_for("NtWow64ReadVirtualMemory64", arch="wow64")
-    assert db.ssns_for("NtWow64ReadVirtualMemory64", arch="x64") == {}
-
-
-def test_bundled_database_records_win32k_renumbering():
-    db = T.load_default_database()
-    ambiguous = db.ambiguities("x64")
-    assert len(ambiguous) == 1151 and min(ambiguous) == 0x115B  # ntdll numbers are identical in all four builds
-    assert len(db.ambiguities("wow64")) == 1149
-    assert db.ssns_for("NtDxgkGetContextQos") == {"10.0.26100.9818-x64": 0x115B, "10.0.26100.9974-x64": 0x115B}
-    old = db.lookup(0x115B, build="26100.9549")
-    new = db.lookup(0x115B, build="26100.9818")
-    assert old == ["NtDxgkGetNativeFenceLogDetail"] and new == ["NtDxgkGetContextQos"]
-
-
-def test_bundled_database_copies_are_independent():
+def test_no_ssn_table_is_bundled():
+    # SSN tables come only from DLLs or database files the user provides; the function that once loaded
+    # a bundled table stays for callers of the earlier core API and returns a new, empty database.
     first = T.load_default_database()
+    assert first == T.SsnDatabase() and len(first) == 0 and first.entry_count == 0
     first.add_table("custom-1", {1: "NtA"})
     assert "custom-1" not in T.load_default_database()
+    assert not hasattr(T, "DEFAULT_DATABASE_PATH") and not hasattr(T, "_DEFAULT_CACHE")

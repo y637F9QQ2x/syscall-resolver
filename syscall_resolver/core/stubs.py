@@ -63,6 +63,7 @@ import re
 from bisect import bisect_left
 from collections import Counter, deque
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from .errors import ParseError
@@ -84,6 +85,7 @@ __all__ = [
     "MAX_SCAN_BYTES",
     "MAX_STUBS",
     "MAX_STUB_SPAN",
+    "SEARCH_WINDOW",
     "SSN_UNKNOWN",
     "STUB_KINDS",
     "SyscallStub",
@@ -105,6 +107,9 @@ MAX_STUB_SPAN = 64
 #: Upper bound on how far (in bytes) any heuristic looks away from a match:
 #: the neighbour walk covers at most 512 slots of at most 64 bytes.
 CONTEXT_SPAN = 64 * 1024
+#: Start positions covered by one regular-expression search.  A search holds the GIL until it
+#: returns, so long buffers are searched in windows of this size (see :func:`_windowed_finditer`).
+SEARCH_WINDOW = 1 << 20
 
 KIND_DIRECT = "direct"
 KIND_INDIRECT = "indirect"
@@ -120,7 +125,7 @@ X86_KINDS = (KIND_SYSENTER, KIND_INT2E, KIND_WOW64)
 STUB_KINDS = X64_KINDS + X86_KINDS
 
 ARCHES = ("x64", "x86")
-_ARCH_ALIASES = {
+_ARCH_ALIASES = MappingProxyType({
     "x64": "x64",
     "x86_64": "x64",
     "x86-64": "x64",
@@ -129,7 +134,7 @@ _ARCH_ALIASES = {
     "i386": "x86",
     "i686": "x86",
     "ia32": "x86",
-}
+})
 
 
 def normalize_arch(arch: str) -> str:
@@ -218,6 +223,28 @@ def _u32(data: bytes, i: int) -> int:
 
 def _u64(data: bytes, i: int) -> int:
     return int.from_bytes(data[i:i + 8], "little")
+
+
+def _windowed_finditer(pattern: re.Pattern[bytes], data: bytes, lo: int, hi: int,
+                       reach: int) -> Iterator[re.Match[bytes]]:
+    """The matches of ``pattern.finditer(data, lo, hi)``, found by searches of at most one window each.
+
+    ``reach`` is the longest possible match (no match is empty).  Each search covers
+    :data:`SEARCH_WINDOW` start positions plus ``reach - 1`` bytes so that a match starting in
+    the window is seen whole; the next window starts where the last reported match ended (or
+    at the window end), which is exactly where a single search over ``[lo, hi)`` would resume.
+    """
+    pos = lo
+    while pos < hi:
+        window_end = min(hi, pos + SEARCH_WINDOW)
+        stop = min(hi, window_end + reach - 1)
+        last = window_end
+        for m in pattern.finditer(data, pos, stop):
+            if m.start() >= window_end:
+                break
+            yield m
+            last = max(last, m.end())
+        pos = last
 
 
 def _match_any(data: bytes, i: int, patterns: Iterable[bytes]) -> int:
@@ -423,7 +450,7 @@ def _check_candidates(count: int) -> None:
 def _scan_x64(data: bytes, base: int) -> List[SyscallStub]:
     stubs: List[SyscallStub] = []
     last_end = 0
-    for count, m in enumerate(_PROLOGUE_RE.finditer(data), 1):
+    for count, m in enumerate(_windowed_finditer(_PROLOGUE_RE, data, 0, len(data), 3), 1):
         _check_candidates(count)
         p = m.start()
         if p < last_end:
@@ -513,6 +540,8 @@ def _recover_hooked(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]:
             for p, ssn, length, description in walk:
                 record = found.get(p)
                 if record is None:
+                    if len(found) >= MAX_STUBS:
+                        raise ParseError(f"more than {MAX_STUBS} syscall stubs; refusing to continue")
                     found[p] = [ssn, length, description, {direction}]
                 elif record[0] != ssn:
                     rejected.add(p)
@@ -540,6 +569,8 @@ def _recover_hooked(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]:
         sides = "both neighbours agree" if both else "one neighbour"
         result.append(SyscallStub(p, ssn, KIND_HOOKED, data[p:p + length], 0.8 if both else 0.7,
                                   f"{description}; SSN inferred from neighbouring stubs (stride {stride:#x}, {sides})"))
+        if len(result) > MAX_STUBS:
+            raise ParseError(f"more than {MAX_STUBS} syscall stubs; refusing to continue")
     return result
 
 
@@ -561,7 +592,7 @@ _WALK_PATTERNS = (
 
 
 def _cmp_rm8_hits(data: bytes, lo: int, hi: int) -> Iterator[Tuple[int, int, int]]:
-    for m in _CMP_RM8_IMM8.finditer(data, lo, hi):
+    for m in _windowed_finditer(_CMP_RM8_IMM8, data, lo, hi, 2):
         p = m.start()
         decoded = _modrm(data, p + 1)
         if decoded is not None and p + 1 + decoded[0] < len(data):
@@ -570,7 +601,7 @@ def _cmp_rm8_hits(data: bytes, lo: int, hi: int) -> Iterator[Tuple[int, int, int
 
 
 def _cmp_al_hits(data: bytes, lo: int, hi: int) -> Iterator[Tuple[int, int, int]]:
-    for m in _CMP_AL_IMM8.finditer(data, lo, hi):
+    for m in _windowed_finditer(_CMP_AL_IMM8, data, lo, hi, 2):
         yield m.start(), m.end(), data[m.start() + 1]
 
 
@@ -582,18 +613,25 @@ def _cmp_imm8_hits(data: bytes, lo: int, hi: int) -> Iterator[Tuple[int, int, in
 def _signature_compare_clusters(data: bytes) -> Iterator[Tuple[int, int]]:
     """Windows of <= 64 bytes that compare bytes against 4C, 8B, D1 and B8 -> ``(start, end)``.
 
-    Streams over the compares with a sliding window, so memory stays constant.
+    Streams over the compares with a sliding window, so memory stays constant; ``counts`` holds
+    how often each constant occurs in the window, so every compare costs O(1).
     """
     window: Deque[Tuple[int, int, int]] = deque()
+    counts: Counter = Counter()
     for hit in _cmp_imm8_hits(data, 0, len(data)):
         if hit[2] not in _SIGNATURE_IMMS:
             continue
         while window and window[0][0] <= hit[0] - _HG_CLUSTER:
-            window.popleft()
+            dropped = window.popleft()[2]
+            counts[dropped] -= 1
+            if not counts[dropped]:
+                del counts[dropped]
         window.append(hit)
-        if {imm for _p, _end, imm in window} == _SIGNATURE_IMMS:
+        counts[hit[2]] += 1
+        if len(counts) == len(_SIGNATURE_IMMS):  # every window entry is one of the four constants
             yield window[0][0], max(end for _p, end, _imm in window)
             window.clear()
+            counts.clear()
 
 
 def _ssn_extraction_evidence(data: bytes, lo: int, hi: int) -> bool:
@@ -790,7 +828,7 @@ def _scan_x86(data: bytes) -> List[SyscallStub]:
 
 # --------------------------------------------------------------------------- public API
 
-_RANK = {KIND_HELLS_GATE: 2, KIND_DYNAMIC: 1}
+_RANK = MappingProxyType({KIND_HELLS_GATE: 2, KIND_DYNAMIC: 1})
 
 
 def _finalize(stubs: List[SyscallStub]) -> List[SyscallStub]:

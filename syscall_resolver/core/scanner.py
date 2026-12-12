@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Iterable, List, Optional
 
 from .reader import BytesLike
@@ -22,14 +23,14 @@ __all__ = [
 
 #: SSN numberings consulted for each stub kind, in order.  WoW64 stubs carry
 #: native x64 numbers, so x64 tables are the fallback for them.
-TABLE_ARCH_FOR_KIND = {
+TABLE_ARCH_FOR_KIND = MappingProxyType({
     KIND_DIRECT: ("x64",),
     KIND_INDIRECT: ("x64",),
     KIND_HOOKED: ("x64",),
     KIND_WOW64: ("wow64", "x64"),
     KIND_SYSENTER: ("x86",),
     KIND_INT2E: ("x86",),
-}
+})
 #: Confidence multiplier for a known SSN that no selected table defines.
 UNRESOLVED_FACTOR = 0.5
 

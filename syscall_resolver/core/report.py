@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Iterable, List, Optional, Sequence
 
@@ -54,6 +55,33 @@ def _cell(text: str) -> str:
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
 
 
+_MARKDOWN_SYNTAX = re.compile(r"[`*_{}\[\]#+!<>&]")
+
+
+def _escape_syntax(match: re.Match[str]) -> str:
+    char = match.group(0)
+    if char == "&":
+        return "&amp;"
+    if char == "<":
+        return "&lt;"
+    if char == ">":
+        return "&gt;"
+    return "\\" + char
+
+
+def _untrusted(text: str) -> str:
+    """:func:`_cell` plus escapes for Markdown syntax, for text that comes from the analysed file or the
+    user (function and file names, database sources).
+
+    ``&``, ``<`` and ``>`` become HTML character references, so the output never contains a raw ``<``
+    and cannot form raw HTML or an autolink even in a renderer that ignores backslash escapes before
+    ``<``. The other Markdown punctuation is backslash-escaped; with ``[``/``]`` escaped the text cannot
+    form links or images. Parentheses are left alone: without an unescaped ``]`` before them they are
+    plain text. One pass over the text, so no escape is itself escaped again.
+    """
+    return _MARKDOWN_SYNTAX.sub(_escape_syntax, _cell(text))
+
+
 def _rows(results: Sequence[ResolvedSyscall]) -> List[List[str]]:
     rows = []
     for r in results[:MAX_REPORT_ROWS]:
@@ -77,8 +105,8 @@ def _summary(results: Sequence[ResolvedSyscall]) -> str:
 
 def results_markdown(results: Sequence[ResolvedSyscall], *, title: str = "Syscall Resolver",
                      context: Iterable[str] = ()) -> str:
-    lines = [f"# {_cell(title)}", ""]
-    lines += [f"- {_cell(item)}" for item in context]
+    lines = [f"# {_untrusted(title)}", ""]
+    lines += [f"- {_untrusted(item)}" for item in context]
     lines += [f"- {_summary(results)}", ""]
     if results:
         lines.append("| Address | Kind | SSN | Name | Confidence | Detail |")
@@ -108,7 +136,7 @@ def database_markdown(db: SsnDatabase, *, max_ambiguities: int = 200) -> str:
         lines.append("|---|---|---|---|")
         for build_id in db:
             info = db.info(build_id)
-            lines.append(f"| {_cell(build_id)} | {info.arch} | {len(db[build_id])} | {_cell(info.source or '-')} |")
+            lines.append(f"| {_cell(build_id)} | {info.arch} | {len(db[build_id])} | {_untrusted(info.source or '-')} |")
     for arch in TABLE_ARCHES:
         ambiguous = db.ambiguities(arch)
         if not ambiguous:

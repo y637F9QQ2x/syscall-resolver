@@ -8,7 +8,7 @@ import threading
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 import binaryninja as bn
 
@@ -16,14 +16,17 @@ from . import bn_adapter as adapter
 from .core.errors import ParseError
 from .core.report import database_markdown, results_markdown, results_plaintext
 from .core.scanner import ResolvedSyscall, scan_syscalls, select_builds
-from .core.ssn_table import SsnDatabase, load_default_database
+from .core.ssn_table import MAX_DB_BYTES, SsnDatabase
 from .core.syscall_dll import SyscallDllTable, analyze_syscall_dll
 
 __all__ = [
     "MENU",
     "SETTINGS_GROUP",
     "BuildTableTask",
+    "ExportDatabaseTask",
+    "LoadTableTask",
     "ScanTask",
+    "ShowDatabaseTask",
     "Options",
     "add_dll_table",
     "current_database",
@@ -35,6 +38,14 @@ __all__ = [
 MENU = "Syscall Resolver"
 SETTINGS_GROUP = "syscall_resolver"
 MAX_INPUT_FILE = 256 * 1024 * 1024
+#: A scan stops collecting findings at this many (memory and annotation time stay bounded).
+MAX_FINDINGS = 250_000
+#: Problem ranges listed in a report's "Not fully scanned" line.
+_REPORTED_PROBLEMS = 5
+#: Report line of a scan that had no SSN table to name its findings with (none is bundled).
+NO_TABLES_NOTE = ("No SSN table is loaded, so no SSN is named: add the ntdll.dll / win32u.dll of the targeted "
+                  "Windows version with 'Load SSN Table From File...' or 'Build SSN Table From This View', "
+                  "or list database files in the 'Extra SSN databases' setting")
 #: File-dialog filter in the Qt syntax that Binary Ninja's ``get_save_filename_input`` expects.
 EXPORT_FILTER = "SSN database (*.json.gz *.json)"
 _ARCH_CHOICES = ("x64", "x86")
@@ -109,7 +120,7 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "elementType": "string",
         "default": [],
         "description": ("Paths of .json or .json.gz SSN databases (for example written by "
-                        "'Export SSN Database...') merged with the bundled database before each scan."),
+                        "'Export SSN Database...') merged with the tables of this session before each scan."),
         "ignore": _NOT_PROJECT_OR_RESOURCE,
     }),
 )
@@ -186,6 +197,22 @@ def _add_session_table(build_id: str, table, *, arch: str, source: str) -> None:
         _SESSION_DB.add_table(build_id, table, arch=arch, source=source, on_conflict="override")
 
 
+def _merge_session(db: SsnDatabase) -> None:
+    """Add every build of ``db`` to the session, or none of them.
+
+    The builds are merged into a copy that replaces the session only when all of them were
+    accepted; a ``ValueError`` (a build id already used with another numbering, the build cap)
+    leaves the session untouched.
+    """
+    global _SESSION_DB
+    with _SESSION_LOCK:
+        staged = _SESSION_DB.copy()
+        for build_id in db:
+            info = db.info(build_id)
+            staged.add_table(build_id, db[build_id], arch=info.arch, source=info.source, on_conflict="override")
+        _SESSION_DB = staged
+
+
 def _merge_into(db: SsnDatabase, other: SsnDatabase, origin: str) -> None:
     """Add every build of ``other`` to ``db`` (``other`` wins SSN conflicts).
 
@@ -201,11 +228,15 @@ def _merge_into(db: SsnDatabase, other: SsnDatabase, origin: str) -> None:
 
 
 def current_database(options: Optional[Options] = None) -> SsnDatabase:
-    """Bundled database + ``databasePaths`` files + session tables (later sources win conflicts)."""
-    db = load_default_database()  # an independent copy
+    """``databasePaths`` files + session tables (later sources win conflicts).
+
+    No SSN table is bundled with the plugin: every table comes from a DLL or database file the
+    user provides.
+    """
+    db = SsnDatabase()
     for path in (options.database_paths if options else ()):
         try:
-            extra = SsnDatabase.load(path)
+            extra = SsnDatabase.from_bytes(adapter.read_regular_file(path, MAX_DB_BYTES))
         except (OSError, ParseError) as exc:
             adapter.log("warn", f"skipping SSN database {path}: {exc}")
             continue
@@ -230,21 +261,25 @@ def _describe_table(table: SyscallDllTable) -> str:
     return text
 
 
+def _parse_table_file(blob: bytes) -> Union[SyscallDllTable, SsnDatabase]:
+    """A syscall DLL (``MZ``) is analysed, anything else is parsed as an SSN database."""
+    if blob[:2] == b"MZ":
+        return analyze_syscall_dll(blob)
+    return SsnDatabase.from_bytes(blob)
+
+
+def _add_table_file(name: str, parsed: Union[SyscallDllTable, SsnDatabase]) -> str:
+    if isinstance(parsed, SyscallDllTable):
+        add_dll_table(parsed)
+        return _describe_table(parsed)
+    _merge_session(parsed)
+    return f"{name}: {len(parsed)} builds, {parsed.entry_count} SSNs"
+
+
 def load_table_file(path: str) -> str:
     """Add a syscall DLL (ntdll/win32u) or an SSN database file to the session; returns a description."""
-    source = Path(path)
-    if source.stat().st_size > MAX_INPUT_FILE:
-        raise ValueError(f"{source.name} is larger than {MAX_INPUT_FILE:#x} bytes")
-    blob = source.read_bytes()
-    if blob[:2] == b"MZ":
-        table = analyze_syscall_dll(blob)
-        add_dll_table(table)
-        return _describe_table(table)
-    db = SsnDatabase.from_bytes(blob)
-    for build_id in db:
-        info = db.info(build_id)
-        _add_session_table(build_id, db[build_id], arch=info.arch, source=info.source)
-    return f"{source.name}: {len(db)} builds, {db.entry_count} SSNs"
+    parsed = _parse_table_file(adapter.read_regular_file(path, MAX_INPUT_FILE))
+    return _add_table_file(Path(path).name, parsed)
 
 
 # --------------------------------------------------------------------------- background tasks
@@ -272,6 +307,35 @@ class ScanTask(bn.BackgroundTaskThread):
         except Exception:
             adapter.log("error", f"scan failed:\n{traceback.format_exc()}")
 
+    def _scan_region(self, region: adapter.ScanRegion, db: SsnDatabase,
+                     build: str) -> Tuple[List[ResolvedSyscall], Optional[str]]:
+        """Findings of one region and, when it was not fully scanned, a note saying why.
+
+        A hard cap of the core (ParseError) first costs only the resolver heuristic, whose candidates
+        are the cheapest to plant: the exact stub patterns are still reported.  Only when that is not
+        enough is the region skipped.
+        """
+        where = f"{len(region.data):#x} bytes at {region.start:#x}"
+        try:
+            # minConfidence is applied after merging the chunks, so that a match with truncated
+            # context at a chunk edge cannot outlive the better match it duplicates.
+            return scan_syscalls(region.data, self.arch, db, build or None, base=region.start), None
+        except ParseError as exc:
+            if self.arch == "x64":
+                try:
+                    found = scan_syscalls(region.data, self.arch, db, build or None, base=region.start,
+                                          find_resolvers=False)
+                except ParseError:
+                    pass
+                else:
+                    return found, f"resolver heuristic skipped for {where}: {exc}"
+            return [], f"skipped {where}: {exc}"
+
+    def _stop_if_cancelled(self) -> bool:
+        if self.cancelled:
+            adapter.log("warn", "scan cancelled; nothing was annotated")
+        return self.cancelled
+
     def _run(self) -> None:
         options = self.options
         db = current_database(options)
@@ -284,26 +348,47 @@ class ScanTask(bn.BackgroundTaskThread):
         total = sum(end - start for start, end in self.ranges) or 1
         done = 0
         findings: List[ResolvedSyscall] = []
+        incomplete: List[str] = []
         for region in adapter.iter_regions(self.bv, self.ranges):
-            if self.cancelled:
-                adapter.log("warn", "scan cancelled; nothing was annotated")
+            if self._stop_if_cancelled():
                 return
             self.progress = f"{MENU}: scanning {region.start:#x} ({min(done / total, 1.0):.0%})"
-            try:
-                # minConfidence is applied after merging the chunks, so that a match with truncated
-                # context at a chunk edge cannot outlive the better match it duplicates.
-                findings += scan_syscalls(region.data, self.arch, db, build or None, base=region.start)
-            except ParseError as exc:
-                adapter.log("warn", f"skipped {len(region.data):#x} bytes at {region.start:#x}: {exc}")
+            found, problem = self._scan_region(region, db, build)
+            if problem is not None:
+                adapter.log("warn", problem)
+                incomplete.append(problem)
+            # Each finding is kept from the region that owns its address, i.e. that saw it with full context.
+            findings += [r for r in found if region.owns(r.address)]
             done += len(region.data)
+            if self._stop_if_cancelled():  # before the next region is read
+                return
+            if len(findings) >= MAX_FINDINGS:
+                note = f"truncated: stopped after {len(findings)} findings at {region.start:#x}"
+                adapter.log("warn", note)
+                incomplete.append(note)
+                break
         self.results = [r for r in adapter.dedupe_by_address(findings) if r.confidence >= options.min_confidence]
         self.progress = f"{MENU}: annotating {len(self.results)} findings"
+        annotated = [0]
+
+        def annotation_progress(index: int, count: int) -> None:
+            annotated[0] = index
+            self.progress = f"{MENU}: annotating {index}/{count}"
+
         self.summary = adapter.apply_results(self.bv, self.results, comments=options.comments, tags=options.tags,
-                                             rename=options.rename, prototypes=options.prototypes)
+                                             rename=options.rename, prototypes=options.prototypes,
+                                             should_cancel=lambda: self.cancelled, progress=annotation_progress)
         s = self.summary
+        if s.cancelled:
+            adapter.log("warn", f"annotation cancelled after {annotated[0]} of {len(self.results)} findings; "
+                                "one undo step reverts them")
+            return
         adapter.log("info", f"{self.title}: {len(self.results)} findings; {s.comments} comments, {s.tags} tags, "
                             f"{s.renamed} renamed, {s.typed} typed, {s.kept_user_names} existing names kept, "
-                            f"{s.ambiguous} ambiguous, {s.errors} errors")
+                            f"{s.ambiguous} ambiguous, {s.errors} errors; "
+                            f"{len(incomplete)} range(s) not fully scanned")
+        if not len(db):
+            adapter.log("info", NO_TABLES_NOTE)
         if options.show_report:
             context = [
                 f"Architecture: {self.arch}",
@@ -311,6 +396,12 @@ class ScanTask(bn.BackgroundTaskThread):
                 f"Build filter: {build or 'none'} ({len(db)} builds known)",
                 f"Minimum confidence: {options.min_confidence:.2f}",
             ]
+            if incomplete:
+                more = " ..." if len(incomplete) > _REPORTED_PROBLEMS else ""
+                context.append(f"Not fully scanned: {len(incomplete)} range(s): "
+                               + "; ".join(incomplete[:_REPORTED_PROBLEMS]) + more)
+            if not len(db):
+                context.append(NO_TABLES_NOTE)
             adapter.show_report(self.bv, self.title,
                                 results_markdown(self.results, title=self.title, context=context),
                                 results_plaintext(self.results, title=self.title, context=context))
@@ -321,13 +412,25 @@ class BuildTableTask(bn.BackgroundTaskThread):
     """Build an SSN table from the file behind a view (ntdll.dll / win32u.dll) and add it to the session."""
 
     def __init__(self, bv) -> None:
-        super().__init__(f"{MENU}: building SSN table", False)
+        super().__init__(f"{MENU}: building SSN table", True)
         self.bv = bv
         self.table: Optional[SyscallDllTable] = None
 
+    def _stop_if_cancelled(self) -> bool:
+        if self.cancelled:
+            adapter.log("warn", "building the SSN table was cancelled; the session is unchanged")
+        return self.cancelled
+
     def run(self) -> None:
         try:
-            table = analyze_syscall_dll(adapter.raw_file_bytes(self.bv))
+            self.progress = f"{MENU}: reading file"
+            blob = adapter.raw_file_bytes(self.bv)
+            if self._stop_if_cancelled():
+                return
+            self.progress = f"{MENU}: parsing exports"
+            table = analyze_syscall_dll(blob)
+            if self._stop_if_cancelled():
+                return
             add_dll_table(table)
             self.table = table
             adapter.log("info", f"added {_describe_table(table)}")
@@ -335,6 +438,113 @@ class BuildTableTask(bn.BackgroundTaskThread):
             adapter.log("error", f"cannot build an SSN table from this view: {exc}")
         except Exception:
             adapter.log("error", f"building the SSN table failed:\n{traceback.format_exc()}")
+
+
+class _CommandTask(bn.BackgroundTaskThread):
+    """The work of a menu command, run off the UI thread and cancellable between its phases.
+
+    Expected failures (unreadable or malformed files) are logged and, with a UI, shown in a
+    message box as ``Cannot <action>``; anything else is logged with its traceback.
+    """
+
+    def __init__(self, progress: str) -> None:
+        super().__init__(f"{MENU}: {progress}", True)
+
+    def _action(self) -> str:
+        raise NotImplementedError
+
+    def _work(self) -> None:
+        raise NotImplementedError
+
+    def _stop_if_cancelled(self) -> bool:
+        if self.cancelled:
+            adapter.log("warn", f"{self._action()}: cancelled; nothing was changed")
+        return self.cancelled
+
+    def _fail(self, log_text: str, message: str) -> None:
+        adapter.log("error", log_text)
+        if adapter.ui_enabled():
+            adapter.show_message(MENU, message, error=True)
+
+    def run(self) -> None:
+        try:
+            self._work()
+        except (OSError, ParseError, ValueError) as exc:
+            self._fail(f"cannot {self._action()}: {exc}", f"Cannot {self._action()}:\n{exc}")
+        except Exception as exc:
+            self._fail(f"{self._action()} failed:\n{traceback.format_exc()}", str(exc))
+
+
+class LoadTableTask(_CommandTask):
+    """Add an ntdll.dll / win32u.dll file or an SSN database file to the session (``description`` on success)."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__("loading an SSN table")
+        self.path = path
+        self.description: Optional[str] = None
+
+    def _action(self) -> str:
+        return f"load {self.path}"
+
+    def _work(self) -> None:
+        name = Path(self.path).name
+        self.progress = f"{MENU}: reading {name}"
+        blob = adapter.read_regular_file(self.path, MAX_INPUT_FILE)
+        if self._stop_if_cancelled():
+            return
+        self.progress = f"{MENU}: parsing {name}"
+        parsed = _parse_table_file(blob)
+        if self._stop_if_cancelled():
+            return
+        self.progress = f"{MENU}: merging {name}"
+        self.description = _add_table_file(name, parsed)
+        adapter.log("info", f"added {self.description}")
+
+
+class ExportDatabaseTask(_CommandTask):
+    """Write the merged database to ``target`` (gzip when it ends in ``.gz``); ``path`` is set once written."""
+
+    def __init__(self, bv, path: str) -> None:
+        super().__init__("exporting the SSN database")
+        self.bv = bv
+        self.target = path
+        self.path: Optional[str] = None
+
+    def _action(self) -> str:
+        return f"export the SSN database to {self.target}"
+
+    def _work(self) -> None:
+        self.progress = f"{MENU}: merging SSN databases"
+        db = current_database(Options.from_settings(self.bv))
+        if self._stop_if_cancelled():
+            return
+        self.progress = f"{MENU}: writing {Path(self.target).name}"
+        blob = db.to_gzip_bytes() if self.target.lower().endswith(".gz") else db.to_json_bytes()
+        if self._stop_if_cancelled():
+            return
+        adapter.write_file_atomic(self.target, blob)
+        self.path = self.target
+        adapter.log("info", f"wrote {len(db)} builds / {db.entry_count} SSNs to {self.target}")
+
+
+class ShowDatabaseTask(_CommandTask):
+    """Report the builds and ambiguous SSNs of the merged database (``text`` holds the Markdown)."""
+
+    def __init__(self, bv) -> None:
+        super().__init__("summarizing the SSN database")
+        self.bv = bv
+        self.text: Optional[str] = None
+
+    def _action(self) -> str:
+        return "show the SSN database"
+
+    def _work(self) -> None:
+        self.progress = f"{MENU}: merging SSN databases"
+        text = database_markdown(current_database(Options.from_settings(self.bv)))
+        if self._stop_if_cancelled():
+            return
+        self.text = text
+        adapter.show_report(self.bv, f"{MENU}: SSN database", text, text)
 
 
 # --------------------------------------------------------------------------- commands
@@ -405,40 +615,36 @@ def build_table_from_view(bv) -> BuildTableTask:
     return task
 
 
-def load_table_command(bv) -> Optional[str]:
-    """Command: add an ntdll.dll / win32u.dll file or an SSN database file to this session."""
+def load_table_command(bv) -> Optional[LoadTableTask]:
+    """Command: add an ntdll.dll / win32u.dll file or an SSN database file to this session.
+
+    Only the file dialog runs on the UI thread; reading and parsing run in a background task.
+    """
     path = adapter.ask_open_path("Select ntdll.dll, win32u.dll or an SSN database (.json / .json.gz)")
     if path is None:
         return None
-    try:
-        description = load_table_file(path)
-    except (OSError, ParseError, ValueError) as exc:
-        adapter.log("error", f"cannot load {path}: {exc}")
-        if adapter.ui_enabled():
-            adapter.show_message(MENU, f"Cannot load {path}:\n{exc}", error=True)
-        return None
-    adapter.log("info", f"added {description}")
-    return description
+    task = LoadTableTask(path)
+    task.start()
+    return task
 
 
-def export_database_command(bv) -> Optional[str]:
-    """Command: write the merged database (bundled + extra files + session) to a file."""
+def export_database_command(bv) -> Optional[ExportDatabaseTask]:
+    """Command: write the merged database (extra database files + session tables) to a file."""
     path = adapter.ask_save_path("Export SSN database", EXPORT_FILTER, "ssn-database.json.gz")
     if path is None:
         return None
-    if not (path.endswith(".json") or path.endswith(".gz")):
+    if not path.lower().endswith((".json", ".gz")):
         path += ".json.gz"
-    db = current_database(Options.from_settings(bv))
-    db.save(path)
-    adapter.log("info", f"wrote {len(db)} builds / {db.entry_count} SSNs to {path}")
-    return path
+    task = ExportDatabaseTask(bv, path)
+    task.start()
+    return task
 
 
-def show_database_command(bv) -> str:
+def show_database_command(bv) -> ShowDatabaseTask:
     """Command: show the builds and ambiguous SSNs of the merged database."""
-    text = database_markdown(current_database(Options.from_settings(bv)))
-    adapter.show_report(bv, f"{MENU}: SSN database", text, text)
-    return text
+    task = ShowDatabaseTask(bv)
+    task.start()
+    return task
 
 
 def _has_view(bv) -> bool:
@@ -467,7 +673,7 @@ COMMANDS = (
      "Add an ntdll.dll / win32u.dll file or an SSN database file to this session",
      load_table_command, _has_view),
     ("register", "Export SSN Database...",
-     "Save the bundled, configured and session SSN tables as one .json.gz database",
+     "Save the SSN tables of the configured database files and of this session as one database",
      export_database_command, _has_view),
     ("register", "Show SSN Database",
      "Show the known builds and the SSNs whose names differ between builds",

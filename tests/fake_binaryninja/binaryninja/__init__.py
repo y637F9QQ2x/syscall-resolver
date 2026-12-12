@@ -13,7 +13,7 @@ import json
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-# --------------------------------------------------------------------------- enums (values copied from enums.py)
+# --------------------------------------------------------------------------- enums (values as in enums.py, MIT)
 
 
 class SegmentFlag(enum.IntFlag):

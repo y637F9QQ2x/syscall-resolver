@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import binaryninja as bn
 
+from .core.errors import ParseError
 from .core.report import COMMENT_PREFIX, format_comment, merge_comment
 from .core.scanner import ResolvedSyscall
 from .core.stubs import CONTEXT_SPAN, KIND_DYNAMIC, KIND_HELLS_GATE
@@ -29,30 +33,53 @@ __all__ = [
     "log",
     "merge_ranges",
     "raw_file_bytes",
+    "read_regular_file",
     "show_message",
     "show_report",
     "ui_enabled",
     "view_arch",
     "view_ranges",
+    "write_file_atomic",
 ]
 
 LOGGER_NAME = "Syscall Resolver"
 TAG_TYPE_NAME = "Syscall"
 TAG_ICON = "⚙"
-CHUNK_SIZE = 16 * 1024 * 1024
+#: Bytes scanned per region.  Small enough that cancellation is polled often and that the core's
+#: per-call caps (candidates, stubs) cannot be reached inside one region.
+CHUNK_SIZE = 1 << 20
 CHUNK_OVERLAP = CONTEXT_SPAN  # every stub and its heuristic context fits in the overlap
 MAX_RAW_FILE = 256 * 1024 * 1024
 NTDLL_TYPE_LIBRARY = "ntdll.dll"
+#: Results annotated between two progress updates / cancellation polls.
+APPLY_BATCH = 1000
 
 _BN_ARCH = {"x86_64": "x64", "x86": "x86"}
 
 
 @dataclass(frozen=True)
 class ScanRegion:
-    """Bytes read from the view; ``start`` is the address of ``data[0]``."""
+    """Bytes read from the view; ``start`` is the address of ``data[0]``.
+
+    Findings that start in ``[own_start, own_end)`` belong to this region.  The owned intervals of
+    the regions of one range partition it, and every owned address has at least half the chunk
+    overlap of context on both sides (except at the ends of the range).  Both default to the whole
+    region.
+    """
 
     start: int
     data: bytes
+    own_start: Optional[int] = None
+    own_end: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.own_start is None:
+            object.__setattr__(self, "own_start", self.start)
+        if self.own_end is None:
+            object.__setattr__(self, "own_end", self.start + len(self.data))
+
+    def owns(self, address: int) -> bool:
+        return self.own_start <= address < self.own_end
 
 
 @dataclass
@@ -64,6 +91,7 @@ class ApplySummary:
     kept_user_names: int = 0
     ambiguous: int = 0
     errors: int = 0
+    cancelled: bool = False
 
 
 # --------------------------------------------------------------------------- logging / UI
@@ -167,7 +195,9 @@ def iter_regions(bv, ranges: Iterable[Tuple[int, int]], *, chunk_size: int = CHU
                  overlap: int = CHUNK_OVERLAP) -> Iterator[ScanRegion]:
     """Read ``ranges`` in chunks; consecutive chunks of one range overlap by ``overlap`` bytes.
 
-    Callers merge the findings of all chunks with :func:`dedupe_by_address` (see the plugin's scan task).
+    The boundary between two chunks' owned intervals (:class:`ScanRegion`) lies in the middle of
+    their overlap, so a finding is kept from the chunk that saw it with full context.  Callers keep
+    each chunk's owned findings and merge them with :func:`dedupe_by_address` (see the plugin's scan task).
     """
     if chunk_size <= overlap:
         raise ValueError("chunk_size must be larger than overlap")
@@ -177,8 +207,62 @@ def iter_regions(bv, ranges: Iterable[Tuple[int, int]], *, chunk_size: int = CHU
             read_start = max(start, pos - overlap)
             read_end = min(end, pos + chunk_size)
             data = bv.read(read_start, read_end - read_start) or b""
-            yield ScanRegion(read_start, bytes(data))
+            own_start = start if pos == start else pos - overlap // 2
+            own_end = end if read_end >= end else read_end - overlap // 2
+            yield ScanRegion(read_start, bytes(data), own_start, own_end)
             pos = read_end
+
+
+def read_regular_file(path: str, limit: int) -> bytes:
+    """The bytes of the regular file ``path``; at most ``limit`` bytes are read.
+
+    Directories, devices, FIFOs and other special files are rejected before they are opened (a
+    FIFO would block, ``/dev/zero`` never ends), and the opened file is checked again.  Every
+    failure raises :class:`ParseError`.
+    """
+    name = os.path.basename(str(path)) or str(path)
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise ParseError(f"{name} is not a regular file")
+        with open(path, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ParseError(f"{name} is not a regular file")
+            if info.st_size > limit:
+                raise ParseError(f"{name} is larger than {limit:#x} bytes")
+            blob = stream.read(limit + 1)
+    except OSError as exc:
+        raise ParseError(f"cannot read {path}: {exc}") from None
+    if len(blob) > limit:
+        raise ParseError(f"{name} is larger than {limit:#x} bytes")
+    return blob
+
+
+#: Name parts of the temporary file :func:`write_file_atomic` creates next to its target.
+TEMP_PREFIX = ".syscall-resolver-"
+TEMP_SUFFIX = ".part"
+
+
+def write_file_atomic(path: str, blob: bytes) -> None:
+    """Write ``blob`` to ``path`` so that ``path`` holds either its old or its new contents.
+
+    The bytes go to a temporary file with a random name, created exclusively next to ``path``
+    (``tempfile.mkstemp``: an existing file or link of that name is never opened, followed or
+    overwritten), flushed to disk and then renamed over ``path``.  Nothing is ever deleted: when
+    writing or renaming fails, the error names the unfinished temporary file, which may remain.
+    """
+    target = os.fspath(path)
+    directory = os.path.dirname(os.path.abspath(target))
+    handle, temporary = tempfile.mkstemp(prefix=TEMP_PREFIX, suffix=TEMP_SUFFIX, dir=directory)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(blob)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except OSError as exc:
+        raise OSError(f"{exc} (the unfinished temporary file {os.path.basename(temporary)} "
+                      "may remain next to it)") from exc
 
 
 def raw_file_bytes(bv, limit: int = MAX_RAW_FILE) -> bytes:
@@ -336,7 +420,9 @@ def _name_function(bv, result: ResolvedSyscall, rename: bool, prototypes: bool, 
 
 
 def apply_results(bv, results: Sequence[ResolvedSyscall], *, comments: bool = True, tags: bool = True,
-                  rename: bool = True, prototypes: bool = True) -> ApplySummary:
+                  rename: bool = True, prototypes: bool = True,
+                  should_cancel: Optional[Callable[[], bool]] = None,
+                  progress: Optional[Callable[[int, int], None]] = None) -> ApplySummary:
     """Annotate ``bv`` in one undo group.
 
     Comments and tags carry :func:`~.core.report.format_comment`; earlier
@@ -345,14 +431,25 @@ def apply_results(bv, results: Sequence[ResolvedSyscall], *, comments: bool = Tr
     it has an analysis-generated ``sub_...`` name, and then gets the
     ``ntdll.dll`` type-library prototype if it has no user type yet.  User,
     export, import and debug-info names are never changed.
+
+    Every :data:`APPLY_BATCH` results ``progress(done, total)`` is called and
+    ``should_cancel()`` is polled; when it returns true the batch stops with
+    ``summary.cancelled`` set (the edits made so far stay in the one undo group).
     """
     summary = ApplySummary()
     if not results:
         return summary
+    total = len(results)
     with _undo_group(bv):
         if tags:
             _ensure_tag_type(bv)
-        for result in results:
+        for index, result in enumerate(results):
+            if index and index % APPLY_BATCH == 0:
+                if progress is not None:
+                    progress(index, total)
+                if should_cancel is not None and should_cancel():
+                    summary.cancelled = True
+                    break
             try:
                 address = annotation_address(bv, result.address)
                 line = format_comment(result)

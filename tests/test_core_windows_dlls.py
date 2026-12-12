@@ -1,6 +1,10 @@
 """Optional integration tests against the real system DLLs of the machine running the tests.
 
-Skipped automatically where the files do not exist (Linux, macOS, CI without Windows).
+They only read the files in place; nothing taken from them is stored in the repository.
+
+Opt-in: set SYSCALL_RESOLVER_REAL_BINARIES=1 to run them (they assert properties of operating-system
+files that the repository does not control, so they never run by default, e.g. on CI runners).  They
+are also skipped where the files do not exist (Linux, macOS).
 """
 
 import os
@@ -9,17 +13,20 @@ from pathlib import Path
 import pytest
 
 from syscall_resolver.core.pe_exports import parse_pe_exports, parse_pe_image
-from syscall_resolver.core.ssn_table import build_ssn_table, canonical_name, load_default_database
+from syscall_resolver.core.ssn_table import build_ssn_table, canonical_name
 from syscall_resolver.core.stubs import detect_stubs
 from syscall_resolver.core.syscall_dll import analyze_syscall_dll
 
 WINDOWS = Path(os.environ.get("SystemRoot", r"C:\Windows"))
 SYSTEM32 = WINDOWS / "System32"
 SYSWOW64 = WINDOWS / "SysWOW64"
+REAL = os.environ.get("SYSCALL_RESOLVER_REAL_BINARIES") == "1"
+OPT_IN = "opt-in: set SYSCALL_RESOLVER_REAL_BINARIES=1 to test the system DLLs"
 
 
 def need(path):
-    return pytest.mark.skipif(not path.is_file(), reason=f"{path} is not available")
+    return pytest.mark.skipif(not REAL or not path.is_file(),
+                              reason=OPT_IN if not REAL else f"{path} is not available")
 
 
 def stub_ssns_at_exports(data, arch):
@@ -50,9 +57,6 @@ def test_real_x64_ntdll():
     assert len(found) >= len(table.ssns) - len(table.filled_from_sorted)
     assert all(table.ssns[ssn] == name for name, ssn in found.items())
     assert not [s for s in stubs.values() if s.kind in ("hells_gate", "dynamic", "hooked")]
-    db = load_default_database()
-    if table.build_id in db:
-        assert {s: n for s, n in db[table.build_id].items() if s < 0x1000} == table.ssns
 
 
 @need(SYSTEM32 / "win32u.dll")
@@ -63,9 +67,6 @@ def test_real_x64_win32u():
     assert min(table.ssns) >= 0x1000
     found, _stubs = stub_ssns_at_exports(data, "x64")
     assert all(table.ssns[ssn] == name for name, ssn in found.items())
-    db = load_default_database()
-    if table.build_id in db:
-        assert {s: n for s, n in db[table.build_id].items() if s >= 0x1000} == table.ssns
 
 
 @need(SYSWOW64 / "ntdll.dll")
@@ -83,6 +84,8 @@ def test_real_wow64_ntdll_uses_x64_numbers():
 
 @pytest.mark.parametrize("name", ["kernel32.dll", "kernelbase.dll", "user32.dll"])
 def test_no_resolver_false_positives_in_system_dlls(name):
+    if not REAL:
+        pytest.skip(OPT_IN)
     path = SYSTEM32 / name
     if not path.is_file():
         pytest.skip(f"{path} is not available")

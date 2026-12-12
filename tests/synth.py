@@ -1,4 +1,12 @@
-"""Synthetic test data: syscall stub byte sequences and a small PE writer (tests only)."""
+"""Synthetic test data: syscall stub byte sequences, SSN tables and a small PE writer (tests only).
+
+Nothing here is copied from a Windows file or any other program.  Every stub is
+assembled below from named x86/x64 instruction encodings as documented in the
+Intel 64 and IA-32 Architectures Software Developer's Manual (Volume 2), in the
+instruction order that public write-ups describe for Windows system-call stubs.
+SSN tables are made up for the tests: build ids use the invented build number
+65000, and names other than a few well-known ``Nt*`` API names are invented.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +14,6 @@ import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-KUSD_TEST = bytes.fromhex("f6 04 25 08 03 fe 7f 01")  # test byte ptr [7FFE0308h], 1
 TEXT_RVA = 0x1000
 FILE_ALIGN = 0x200
 SECTION_ALIGN = 0x1000
@@ -16,35 +23,139 @@ def u32(value: int) -> bytes:
     return (value & 0xFFFFFFFF).to_bytes(4, "little")
 
 
+def u16(value: int) -> bytes:
+    return (value & 0xFFFF).to_bytes(2, "little")
+
+
+# --------------------------------------------------------------------------- instruction encodings (Intel SDM)
+
+MOV_R10_RCX = b"\x4c\x8b\xd1"  # REX.W+R 8B /r, ModRM 11 010 001: mov r10, rcx
+SYSCALL = b"\x0f\x05"
+SYSENTER = b"\x0f\x34"
+INT_2E = b"\xcd\x2e"
+RET = b"\xc3"
+NOP = b"\x90"
+NOP5 = b"\x0f\x1f\x44\x00\x00"  # nop dword ptr [rax+rax*1+0]
+NOP8 = b"\x0f\x1f\x84\x00\x00\x00\x00\x00"  # nop dword ptr [rax+rax*1+0] with a disp32
+CALL_EDX = b"\xff\xd2"  # FF /2, ModRM 11 010 010
+MOV_EDX_ESP = b"\x8b\xd4"  # 8B /r, ModRM 11 010 100
+LEA_EDX_ESP4 = b"\x8d\x54\x24\x04"  # 8D /r, ModRM 01 010 100, SIB 00 100 100, disp8 4
+POP_EDX = b"\x5a"  # 58+rd
+
+
+def mov_eax(imm: int) -> bytes:
+    return b"\xb8" + u32(imm)  # B8+rd id
+
+
+def mov_edx(imm: int) -> bytes:
+    return b"\xba" + u32(imm)  # B8+rd id with rd = 2
+
+
+def jne8(displacement: int) -> bytes:
+    return b"\x75" + bytes([displacement & 0xFF])  # 75 cb
+
+
+def jmp32(displacement: int) -> bytes:
+    return b"\xe9" + u32(displacement)  # E9 cd
+
+
+def call32(displacement: int) -> bytes:
+    return b"\xe8" + u32(displacement)  # E8 cd
+
+
+def ret_n(count: int) -> bytes:
+    return b"\xc2" + u16(count)  # C2 iw
+
+
+#: test byte ptr [7FFE0308h], 1: F6 /0 ib, ModRM 00 000 100 + SIB 00 100 101 (absolute disp32)
+KUSD_TEST = b"\xf6\x04\x25" + u32(0x7FFE0308) + b"\x01"
+#: call dword ptr fs:[0C0h]: segment prefix 64, FF /2, ModRM 00 010 101 (disp32)
+CALL_FS_C0 = b"\x64\xff\x15" + u32(0xC0)
+
+
+# --------------------------------------------------------------------------- stubs
+
+
 def x64_stub_win10(ssn: int) -> bytes:
-    """32-byte stub exactly as in Windows 10/11 x64 ntdll.dll / win32u.dll."""
-    return (b"\x4c\x8b\xd1\xb8" + u32(ssn) + KUSD_TEST + b"\x75\x03\x0f\x05\xc3\xcd\x2e\xc3"
-            + b"\x0f\x1f\x84\x00\x00\x00\x00\x00")
+    """32-byte x64 stub in the layout that Windows 10/11 ntdll.dll and win32u.dll use.
+
+    mov r10, rcx; mov eax, SSN; test byte ptr [7FFE0308h], 1; jne +3; syscall; ret;
+    int 2Eh; ret; 8-byte nop.
+    """
+    return MOV_R10_RCX + mov_eax(ssn) + KUSD_TEST + jne8(3) + SYSCALL + RET + INT_2E + RET + NOP8
 
 
 def x64_stub_win7(ssn: int) -> bytes:
-    """16-byte Windows 7-style stub: mov r10, rcx; mov eax, SSN; syscall; ret; nop."""
-    return b"\x4c\x8b\xd1\xb8" + u32(ssn) + b"\x0f\x05\xc3" + b"\x0f\x1f\x44\x00\x00"
+    """16-byte Windows 7-style stub: mov r10, rcx; mov eax, SSN; syscall; ret; 5-byte nop."""
+    return MOV_R10_RCX + mov_eax(ssn) + SYSCALL + RET + NOP5
 
 
-def wow64_stub(ssn: int, high: int = 0, target: int = 0x4B33A220, ret: int = 8) -> bytes:
-    """16-byte Windows 10/11 WoW64 ntdll stub: mov eax, imm; mov edx, imm; call edx; ret n; nop."""
-    return b"\xb8" + u32(ssn | (high << 16)) + b"\xba" + u32(target) + b"\xff\xd2\xc2" + ret.to_bytes(2, "little") + b"\x90"
+def wow64_stub(ssn: int, high: int = 0, target: int = 0x6B401230, ret: int = 8) -> bytes:
+    """16-byte WoW64 stub layout: mov eax, imm; mov edx, imm; call edx; ret n; nop.
+
+    ``high`` fills the upper 16 bits of the immediate (WoW64 keeps other data there); ``target``
+    is a made-up address of the WoW64 transition code.
+    """
+    return mov_eax(ssn | (high << 16)) + mov_edx(target) + CALL_EDX + ret_n(ret) + NOP
+
+
+def wow64_fs_stub(ssn: int, marker: int = 0x4B, ret: int = 0x14) -> bytes:
+    """WoW64 stub layout that checks its own bytes before ``call dword ptr fs:[0C0h]``.
+
+    mov eax, SSN; call $+5; pop edx; cmp byte ptr [edx+14h], marker; jne +14; call fs:[0C0h]; ret n.
+    """
+    check = b"\x80\x7a\x14" + bytes([marker])  # 80 /7 ib, ModRM 01 111 010, disp8 14h
+    return mov_eax(ssn) + call32(0) + POP_EDX + check + jne8(14) + CALL_FS_C0 + ret_n(ret)
 
 
 def x86_native_stub(ssn: int, ret: int = 8) -> bytes:
-    """Windows 10 32-bit native stub: mov eax, SSN; call +3; ret n; mov edx, esp; sysenter; ret."""
-    return b"\xb8" + u32(ssn) + b"\xe8\x03\x00\x00\x00\xc2" + ret.to_bytes(2, "little") + b"\x8b\xd4\x0f\x34\xc3"
+    """32-bit native stub layout: mov eax, SSN; call +3; ret n; mov edx, esp; sysenter; ret."""
+    return mov_eax(ssn) + call32(3) + ret_n(ret) + MOV_EDX_ESP + SYSENTER + RET
 
 
 def x86_int2e_stub(ssn: int, ret: int = 8) -> bytes:
-    """Windows 2000-style stub: mov eax, SSN; lea edx, [esp+4]; int 2Eh; ret n."""
-    return b"\xb8" + u32(ssn) + b"\x8d\x54\x24\x04\xcd\x2e\xc2" + ret.to_bytes(2, "little")
+    """Older 32-bit stub layout: mov eax, SSN; lea edx, [esp+4]; int 2Eh; ret n."""
+    return mov_eax(ssn) + LEA_EDX_ESP4 + INT_2E + ret_n(ret)
 
 
 def jmp_stub(rel32: int, pad: int = 11) -> bytes:
-    """x64 ntdll NtQuerySystemTime: a jmp to RtlQuerySystemTime instead of a system call."""
-    return b"\xe9" + u32(rel32) + b"\x66" * 3 + b"\x0f\x1f\x84\x00\x00\x00\x00\x00"[: max(0, pad - 3)]
+    """An export that jumps elsewhere instead of making a system call (as x64 NtQuerySystemTime does)."""
+    return jmp32(rel32) + b"\x66" * 3 + NOP8[: max(0, pad - 3)]
+
+
+#: Written for the tests: a resolver that checks a stub's first four bytes one by one, then reads its SSN.
+BYTE_COMPARE_RESOLVER = bytes.fromhex(
+    "80 3a 4c 75 17"  # cmp byte ptr [rdx], 4Ch; jne fail
+    "80 7a 01 8b 75 11"  # cmp byte ptr [rdx+1], 8Bh; jne fail
+    "80 7a 02 d1 75 0b"  # cmp byte ptr [rdx+2], 0D1h; jne fail
+    "80 7a 03 b8 75 05"  # cmp byte ptr [rdx+3], 0B8h; jne fail
+    "0f b7 42 04 c3"  # movzx eax, word ptr [rdx+4]; ret
+    "83 c8 ff c3")  # fail: or eax, -1; ret
+#: Ordinary code that starts like a stub: shl rdx, 4; mov r10, rcx; mov eax, 1; test byte ptr [rdx+10h], 8; je +22h
+ORDINARY_CODE_NOT_A_STUB = bytes.fromhex("48 c1 e2 04 4c 8b d1 b8 01 00 00 00 f6 42 10 08 74 22")
+
+
+# --------------------------------------------------------------------------- SSN tables
+
+LAB_OLD, LAB_NEW = "10.0.65000.1-x64", "10.0.65000.2-x64"
+#: An SSN that the two synthetic builds give different names (as monthly Windows updates can).
+RENUMBERED_SSN = 0x115B
+OLD_NAME, NEW_NAME = "NtLabRenumberedService", "NtLabInsertedService"
+
+
+def lab_database():
+    """A small synthetic SSN database with two x64 builds, ``LAB_OLD`` and ``LAB_NEW``.
+
+    Both map SSN 0x18 to ``NtAllocateVirtualMemory`` and 0x50 to ``NtProtectVirtualMemory``;
+    :data:`RENUMBERED_SSN` has a different, invented name in each build.
+    """
+    from syscall_resolver.core.ssn_table import SsnDatabase
+
+    db = SsnDatabase()
+    common = {0x18: "NtAllocateVirtualMemory", 0x50: "NtProtectVirtualMemory"}
+    db.add_table(LAB_OLD, {**common, RENUMBERED_SSN: OLD_NAME}, source="lab")
+    db.add_table(LAB_NEW, {**common, RENUMBERED_SSN: NEW_NAME}, source="lab")
+    return db
 
 
 @dataclass

@@ -8,14 +8,12 @@ from syscall_resolver.core import ssn_table as T
 from syscall_resolver.core import stubs as S
 from syscall_resolver.core import syscall_dll as D
 from syscall_resolver.core.errors import ParseError
-from synth import (Export, build_pe, mutate, ntdll_x64, u32, wow64_stub, x64_stub_win7, x64_stub_win10,
-                   x86_int2e_stub, x86_native_stub)
+from synth import (BYTE_COMPARE_RESOLVER, ORDINARY_CODE_NOT_A_STUB, Export, build_pe, lab_database, mutate,
+                   ntdll_x64, u32, wow64_fs_stub, wow64_stub, x64_stub_win7, x64_stub_win10, x86_int2e_stub,
+                   x86_native_stub)
 
 ITERATIONS = 2500
 RESOLVER = bytes.fromhex("81 38 4c 8b d1 b8 75 10 48 83 c0 20 80 38 e9 0f b6 50 05 0f b6 40 04 c1 e2 08 0b c2 c3")
-MSVC_RESOLVER = bytes.fromhex(
-    "80 3c 08 4c 75 40 80 7c 08 01 8b 75 39 80 7c 08 02 d1 75 32 80 7c 08 03 b8 75 2b"
-    "80 7c 08 06 00 75 24 0f b6 54 08 05 0f b6 44 08 04 c3")
 
 
 def x64_corpus():
@@ -29,11 +27,11 @@ def x64_corpus():
         bytes(hooked),
         bytes(gadget),
         b"".join(x64_stub_win7(i) for i in range(6)),
-        RESOLVER + MSVC_RESOLVER,
-        bytes.fromhex("4c 8b d1 8b 05 f2 0f 00 00 0f 05 c3 8b 05 10 00 00 00 4c 8b d1 0f 05 c3 4c 8b d1 0f 05 c3"),
+        RESOLVER + BYTE_COMPARE_RESOLVER,
+        bytes.fromhex("4c 8b d1 8b 05 38 21 00 00 0f 05 c3 8b 05 10 00 00 00 4c 8b d1 0f 05 c3 4c 8b d1 0f 05 c3"),
         bytes.fromhex("4c 8b d1 b8 18 00 00 00 ff 25 02 00 00 00 cc cc") + b"\x00" * 8,
         bytes.fromhex("4c 8b d1 b8 18 00 00 00 49 bb") + b"\x11" * 8 + bytes.fromhex("41 ff e3 b8 18 00 00 00 49 89 ca 0f 05"),
-        bytes.fromhex("49 c1 e0 05 4c 8b d1 b8 01 00 00 00 41 f6 44 08 40 02 74 3e"),
+        ORDINARY_CODE_NOT_A_STUB,
     ]
 
 
@@ -41,7 +39,7 @@ def x86_corpus():
     return [
         b"".join(wow64_stub(i, high=i % 3) for i in range(6)),
         x86_native_stub(0x10) + x86_int2e_stub(0x11) + x86_native_stub(0x12),
-        bytes.fromhex("b8 19 00 00 00 e8 00 00 00 00 5a 80 7a 14 4b 75 0e 64 ff 15 c0 00 00 00 c2 14 00"),
+        wow64_fs_stub(0x2C, marker=0x3A, ret=0x10),
         bytes.fromhex("b8 18 00 00 00 ba 00 03 fe 7f ff 12 c2 08 00 b8 18 00 00 00 b9 00 00 00 00 8d 54 24 04"
                       "64 ff 15 c0 00 00 00 83 c4 04 c2 14 00"),
     ]
@@ -170,14 +168,15 @@ def test_fuzz_ssn_database_loader():
 
 def test_fuzz_scan_and_resolve():
     rng = random.Random(0x5EED0006)
-    db = T.load_default_database()
+    db = lab_database()
+    db.add_table("10.0.65000.2-wow64", {1: "NtWow64A", 0x18: "NtAllocateVirtualMemory"}, arch="wow64")
     corpus = [(d, "x64") for d in x64_corpus()] + [(d, "x86") for d in x86_corpus()]
     for _ in range(2000):
         data, arch = rng.choice(corpus)
         data = mutate(rng, data)
         base = rng.choice((0, 0x10000000, 0x140000000))
         try:
-            results = SC.scan_syscalls(data, arch, db, rng.choice((None, "", "26100", "26100.9818")), base=base,
+            results = SC.scan_syscalls(data, arch, db, rng.choice((None, "", "65000", "65000.2")), base=base,
                                        min_confidence=rng.random() * 0.5)
         except ParseError:
             continue

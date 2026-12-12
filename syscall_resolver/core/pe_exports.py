@@ -7,7 +7,8 @@ functions either return a result or raise :class:`~.errors.ParseError`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from types import MappingProxyType
+from typing import Dict, List, Optional, Tuple
 
 from .errors import ParseError
 from .reader import ByteReader, BytesLike, as_bytes
@@ -16,9 +17,11 @@ __all__ = [
     "MACHINE_AMD64",
     "MACHINE_I386",
     "MAX_EXPORTS",
+    "MAX_EXPORT_NAME_CHARS",
     "MAX_NAME_LENGTH",
     "MAX_PE_BYTES",
     "MAX_SECTIONS",
+    "MAX_VERSION_CANDIDATES",
     "ExportDirectory",
     "PEExport",
     "PEImage",
@@ -33,11 +36,16 @@ MAX_PE_BYTES = 256 * 1024 * 1024
 MAX_SECTIONS = 96  # the Windows loader limit
 MAX_EXPORTS = 0x10000  # ordinals are 16-bit
 MAX_NAME_LENGTH = 4096
+#: Characters decoded for all export names and forwarders of one directory together (real DLLs
+#: need well under 2 MiB); a name RVA used by several exports is decoded once.
+MAX_EXPORT_NAME_CHARS = 16 * 1024 * 1024
 MAX_VERSION_SCAN = 64 * 1024 * 1024
+#: ``VS_FIXEDFILEINFO`` signature hits examined before :func:`find_file_version` gives up.
+MAX_VERSION_CANDIDATES = 4096
 
 MACHINE_I386 = 0x014C
 MACHINE_AMD64 = 0x8664
-_MACHINE_ARCH = {MACHINE_I386: "x86", MACHINE_AMD64: "x64"}
+_MACHINE_ARCH = MappingProxyType({MACHINE_I386: "x86", MACHINE_AMD64: "x64"})
 
 _PE32 = 0x10B
 _PE32_PLUS = 0x20B
@@ -227,6 +235,22 @@ def parse_export_directory(data: BytesLike, *, mapped: bool = False,
     except ParseError:
         dll_name = None  # cosmetic field; exports are still usable without it
     exports: List[PEExport] = []
+    # Each distinct string RVA is decoded once, and the decoded total is capped: many pointers to
+    # one long name (or into one long run of bytes) must not multiply memory and time.
+    decoded: Dict[int, str] = {}
+    budget = MAX_EXPORT_NAME_CHARS
+
+    def text_at(string_rva: int, what: str) -> str:
+        nonlocal budget
+        text = decoded.get(string_rva)
+        if text is None:
+            text = _string_at_rva(r, image, string_rva, what)
+            budget -= len(text)
+            if budget < 0:
+                raise ParseError(f"export names exceed {MAX_EXPORT_NAME_CHARS} characters")
+            decoded[string_rva] = text
+        return text
+
     if name_count:
         if not function_count:
             raise ParseError("export names present but the address table is empty")
@@ -237,13 +261,13 @@ def parse_export_directory(data: BytesLike, *, mapped: bool = False,
             index = r.u16(ordinals + 2 * i)
             if index >= function_count:
                 raise ParseError(f"export ordinal index {index} is outside the {function_count}-entry address table")
-            name = _string_at_rva(r, image, r.u32(names + 4 * i), "export name")
+            name = text_at(r.u32(names + 4 * i), "export name")
             if not name:
                 raise ParseError(f"export name #{i} is empty")
             rva = r.u32(functions + 4 * index)
             forwarder = None
             if directory_rva <= rva < directory_rva + directory_size:
-                forwarder = _string_at_rva(r, image, rva, "export forwarder")
+                forwarder = text_at(rva, "export forwarder")
             exports.append(PEExport(name, ordinal_base + index, rva, forwarder))
     return ExportDirectory(dll_name, timestamp, ordinal_base, function_count, tuple(exports))
 
@@ -258,7 +282,8 @@ def find_file_version(data: BytesLike, image: Optional[PEImage] = None) -> Optio
 
     The resource directory is not walked; the ``VS_VERSION_INFO`` block is
     located by its signature inside the resource data (or the whole file if
-    the resource directory cannot be mapped).
+    the resource directory cannot be mapped).  At most
+    :data:`MAX_VERSION_CANDIDATES` signature hits are examined.
     """
     buf = as_bytes(data, limit=MAX_PE_BYTES, what="PE input")
     lo, hi = 0, min(len(buf), MAX_VERSION_SCAN)
@@ -268,7 +293,11 @@ def find_file_version(data: BytesLike, image: Optional[PEImage] = None) -> Optio
         if span is not None:
             lo, hi = span[0], span[0] + min(span[1], size or span[1], MAX_VERSION_SCAN)
     pos = buf.find(_VS_FIXEDFILEINFO_SIGNATURE, lo, hi)
+    hits = 0
     while pos >= 0:
+        hits += 1
+        if hits > MAX_VERSION_CANDIDATES:
+            return None
         key_at = buf.rfind(_VS_VERSION_INFO_KEY, max(lo, pos - 48), pos)
         if key_at >= 0 and pos + 52 <= len(buf):
             fields = [int.from_bytes(buf[pos + 4 * k:pos + 4 * k + 4], "little") for k in range(4)]

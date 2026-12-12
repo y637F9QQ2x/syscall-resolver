@@ -1,11 +1,17 @@
 """Tests for bn_adapter against the fake Binary Ninja API."""
 
+import json
+import os
+import sys
+
 import binaryninja as bn
 import pytest
 
 from syscall_resolver import bn_adapter as A
+from syscall_resolver.core.errors import ParseError
 from syscall_resolver.core.report import format_comment
 from syscall_resolver.core.scanner import ResolvedSyscall
+from syscall_resolver.core.ssn_table import FORMAT_NAME, SsnDatabase
 
 R, W, X = bn.SegmentFlag.SegmentReadable, bn.SegmentFlag.SegmentWritable, bn.SegmentFlag.SegmentExecutable
 PROTOTYPE = bn.Type("NTSTATUS NtAllocateVirtualMemory(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG)")
@@ -66,6 +72,28 @@ def test_iter_regions_overlap_and_coverage():
     assert [(r.start, r.data) for r in beyond] == [(0x1050, data[0x50:])]
     with pytest.raises(ValueError):
         list(A.iter_regions(bv, [(0x1000, 0x1010)], chunk_size=8, overlap=8))
+
+
+def test_chunks_are_small_and_overlap_by_the_context_span():
+    assert A.CHUNK_OVERLAP < A.CHUNK_SIZE <= 1 << 20
+
+
+def test_owned_intervals_partition_each_range():
+    bv = view(bytes(range(256)) * 4)
+    for chunk, overlap in ((40, 8), (40, 9), (0x100, 0x40), (0x1000, 8)):
+        for start, end in ((0x1000, 0x1064), (0x1003, 0x1400), (0x1100, 0x1101)):
+            regions = list(A.iter_regions(bv, [(start, end)], chunk_size=chunk, overlap=overlap))
+            owned = [(r.own_start, r.own_end) for r in regions]
+            assert owned[0][0] == start and owned[-1][1] == end
+            assert all(a[1] == b[0] for a, b in zip(owned, owned[1:]))  # no gap, no double ownership
+            for region in regions:
+                assert region.start <= region.own_start < region.own_end <= region.start + len(region.data)
+                if region.own_start != start:
+                    assert region.own_start - region.start >= overlap // 2  # context before
+                if region.own_end != end:
+                    assert region.start + len(region.data) - region.own_end >= overlap // 2  # context after
+    whole = A.ScanRegion(0x10, b"abc")
+    assert (whole.own_start, whole.own_end) == (0x10, 0x13) and whole.owns(0x12) and not whole.owns(0x13)
 
 
 def test_raw_file_bytes():
@@ -223,6 +251,26 @@ def test_undo_fallback_and_empty_batches():
     assert A.apply_results(bv, []) == A.ApplySummary() and bv.undo_groups == 1
 
 
+def test_annotation_reports_progress_and_can_be_cancelled():
+    bv = view(b"\x90" * 0x2000)
+    results = [res(0x1000 + i, names=(), ssn=-1, kind="dynamic", confidence=0.6) for i in range(2500)]
+    polls, updates = [], []
+
+    def should_cancel():
+        polls.append(len(polls))
+        return len(polls) > 1  # true from the second poll on
+
+    summary = A.apply_results(bv, results, rename=False, prototypes=False, should_cancel=should_cancel,
+                              progress=lambda done, total: updates.append((done, total)))
+    assert summary.cancelled and len(polls) == 2
+    assert updates == [(A.APPLY_BATCH, 2500), (2 * A.APPLY_BATCH, 2500)]
+    assert summary.comments == len(bv.comments) == 2 * A.APPLY_BATCH < 2500
+    assert bv.undo_groups == 1  # the partial batch is still one undo step
+    complete = A.apply_results(view(b"\x90" * 0x2000), results, rename=False, prototypes=False,
+                               should_cancel=lambda: False)
+    assert not complete.cancelled and complete.comments == 2500
+
+
 def test_one_failing_address_does_not_abort_the_batch():
     bv = view()
     broken = bv.add_fake_function(0x1000, 0x1020)
@@ -305,6 +353,85 @@ def test_foreign_tags_are_left_alone():
     assert A.apply_results(bv, [res(0x1000)], rename=False, prototypes=False).tags == 1
     assert [(t.type.name, t.data) for t in bv.tags[0x1000]] == [
         ("Bookmarks", "mine"), ("Syscall", "written by hand"), ("Syscall", format_comment(res(0x1000)))]
+
+
+# --------------------------------------------------------------------------- files
+
+
+def test_database_files_round_trip_through_the_file_helpers(tmp_path):
+    # Moved from test_core_ssn_table: the core only converts bytes, the adapter reads and writes files.
+    db = SsnDatabase()
+    db.add_table("10.0.19041.1-x64", {0x18: "NtAllocateVirtualMemory"}, source="ntdll.dll")
+    db.add_table("10.0.26100.1-wow64", {0x1EA: "NtWow64AllocateVirtualMemory64"}, arch="wow64")
+    for name, blob in (("db.json", db.to_json_bytes()), ("db.json.gz", db.to_gzip_bytes())):
+        A.write_file_atomic(str(tmp_path / name), blob)
+        loaded = SsnDatabase.from_bytes(A.read_regular_file(str(tmp_path / name), 1 << 20))
+        assert loaded == db and loaded.info("10.0.26100.1-wow64").arch == "wow64"
+        assert loaded.info("10.0.19041.1-x64").source == "ntdll.dll"
+    assert (tmp_path / "db.json.gz").read_bytes()[:2] == b"\x1f\x8b"
+    assert json.loads((tmp_path / "db.json").read_bytes())["format"] == FORMAT_NAME
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["db.json", "db.json.gz"]  # no .part file left
+
+
+def test_read_regular_file_size_cap(tmp_path):
+    # Moved from test_core_ssn_table's load size cap.
+    path = tmp_path / "big.json"
+    path.write_bytes(b" " * 100)
+    assert A.read_regular_file(str(path), 100) == b" " * 100
+    with pytest.raises(ParseError, match="larger"):
+        A.read_regular_file(str(path), 10)
+
+
+def test_read_regular_file_rejects_special_files(tmp_path):
+    with pytest.raises(ParseError, match="not a regular file"):
+        A.read_regular_file(str(tmp_path), 1 << 20)
+    with pytest.raises(ParseError, match="cannot read"):
+        A.read_regular_file(str(tmp_path / "missing.json"), 1 << 20)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="FIFOs and /dev/null are POSIX")
+def test_read_regular_file_rejects_fifos_and_devices_without_blocking(tmp_path):
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ParseError, match="not a regular file"):
+        A.read_regular_file(str(fifo), 1 << 20)  # opening it would block until a writer appears
+    with pytest.raises(ParseError, match="not a regular file"):
+        A.read_regular_file(os.devnull, 1 << 20)
+
+
+def test_write_file_atomic_replaces_the_target(tmp_path):
+    target = tmp_path / "out.json"
+    target.write_bytes(b"old")
+    A.write_file_atomic(str(target), b"new contents")
+    assert target.read_bytes() == b"new contents"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.json"]
+
+
+def test_write_file_atomic_never_touches_files_it_did_not_create(tmp_path):
+    # The temporary file has a random, exclusively created name: a file that happens to be called
+    # "<target>.part" (or a planted one) is neither followed nor overwritten.
+    target = tmp_path / "db.json.gz"
+    bystander = tmp_path / "db.json.gz.part"
+    bystander.write_bytes(b"someone else's file")
+    A.write_file_atomic(str(target), b"\x1f\x8bdata")
+    assert target.read_bytes() == b"\x1f\x8bdata" and bystander.read_bytes() == b"someone else's file"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["db.json.gz", "db.json.gz.part"]
+
+
+def test_failed_atomic_write_keeps_the_target_and_names_the_temporary_file(tmp_path, monkeypatch):
+    target = tmp_path / "out.json"
+    target.write_bytes(b"old")
+
+    def refuse(source, destination):
+        raise PermissionError("target is locked")
+
+    monkeypatch.setattr(A.os, "replace", refuse)
+    with pytest.raises(OSError, match="target is locked") as failure:
+        A.write_file_atomic(str(target), b"new contents")
+    assert target.read_bytes() == b"old"  # never half written
+    [left] = [p for p in tmp_path.iterdir() if p.name != "out.json"]  # nothing is deleted, not even our own file
+    assert left.name.startswith(A.TEMP_PREFIX) and left.name.endswith(A.TEMP_SUFFIX)
+    assert left.name in str(failure.value) and left.read_bytes() == b"new contents"
 
 
 # --------------------------------------------------------------------------- logging and interaction

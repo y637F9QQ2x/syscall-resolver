@@ -15,14 +15,11 @@ It is serialized as JSON (optionally gzip-compressed)::
 from __future__ import annotations
 
 import gzip
-import io
 import json
 import re
-import struct
 import zlib
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
-from pathlib import Path
 from types import MappingProxyType
 from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
@@ -30,7 +27,6 @@ from .errors import ParseError
 from .pe_exports import PEExport
 
 __all__ = [
-    "DEFAULT_DATABASE_PATH",
     "FORMAT_NAME",
     "FORMAT_VERSION",
     "BuildInfo",
@@ -49,12 +45,47 @@ MAX_BUILDS = 4096
 MAX_DB_BYTES = 32 * 1024 * 1024
 TABLE_ARCHES = ("x64", "wow64", "x86")
 CONFLICT_POLICIES = ("error", "override", "keep")
-DEFAULT_DATABASE_PATH = Path(__file__).resolve().parent.parent / "data" / "ssn_default.json.gz"
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}\Z")
 _BUILD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,95}\Z")
 _SSN_KEY_RE = re.compile(r"(?:0|[1-9][0-9]{0,4})\Z")
 _SOURCE_MAX = 512
+#: Most '{' / '[' bytes a database that :meth:`SsnDatabase.from_dict` accepts can hold: the root and
+#: 'builds' objects, two objects per build, and raw braces only inside the <= 512-character sources.
+MAX_JSON_CONTAINERS = 2 * MAX_BUILDS + 2 + MAX_BUILDS * _SOURCE_MAX
+#: gzip members accepted in one compressed database (gzip(1) writes one).
+MAX_GZIP_MEMBERS = 64
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _gunzip_capped(blob: bytes, limit: int) -> bytes:
+    """Inflate a gzip stream of at most :data:`MAX_GZIP_MEMBERS` members into at most ``limit`` bytes."""
+    parts: List[bytes] = []
+    total = 0
+    members = 0
+    data = blob
+    while data:
+        if data[:2] != _GZIP_MAGIC:
+            if members and not data.strip(b"\x00"):
+                break  # zero padding after the last member, which gzip(1) also accepts
+            raise ParseError("invalid gzip data: " + ("trailing data after the last member" if members
+                                                        else "not a gzip stream"))
+        members += 1
+        if members > MAX_GZIP_MEMBERS:
+            raise ParseError(f"invalid gzip data: more than {MAX_GZIP_MEMBERS} gzip members")
+        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            chunk = inflater.decompress(data, limit - total + 1)  # max_length >= 1: 0 would mean "unlimited"
+        except zlib.error as exc:
+            raise ParseError(f"invalid gzip data: {exc}") from None
+        total += len(chunk)
+        if total > limit or inflater.unconsumed_tail:
+            raise ParseError(f"decompressed SSN database exceeds {limit:#x} bytes")
+        if not inflater.eof:
+            raise ParseError("invalid gzip data: truncated stream")
+        parts.append(chunk)
+        data = inflater.unused_data
+    return b"".join(parts)
 
 
 def canonical_name(name: str) -> str:
@@ -288,11 +319,6 @@ class SsnDatabase(MappingABC):
     def to_gzip_bytes(self) -> bytes:
         return gzip.compress(self.to_json_bytes(), compresslevel=9, mtime=0)
 
-    def save(self, path: Union[str, Path]) -> None:
-        """Write JSON, gzip-compressed when the file name ends in ``.gz``."""
-        target = Path(path)
-        target.write_bytes(self.to_gzip_bytes() if target.name.endswith(".gz") else self.to_json_bytes())
-
     @classmethod
     def from_dict(cls, obj: object) -> "SsnDatabase":
         if not isinstance(obj, dict):
@@ -329,9 +355,13 @@ class SsnDatabase(MappingABC):
     def from_json_bytes(cls, blob: bytes) -> "SsnDatabase":
         if len(blob) > MAX_DB_BYTES:
             raise ParseError(f"SSN database is larger than {MAX_DB_BYTES:#x} bytes")
+        # A few KiB of "[{},{},...]" would otherwise build millions of objects before from_dict rejects them.
+        if blob.count(b"{") + blob.count(b"[") > MAX_JSON_CONTAINERS:
+            raise ParseError("SSN database JSON holds more objects/arrays than a valid database can; "
+                             "it was not parsed")
         try:
             obj = json.loads(blob.decode("utf-8"))
-        except (ValueError, RecursionError) as exc:
+        except (ValueError, RecursionError, MemoryError) as exc:
             raise ParseError(f"invalid SSN database JSON: {exc}") from None
         return cls.from_dict(obj)
 
@@ -339,27 +369,13 @@ class SsnDatabase(MappingABC):
     def from_gzip_bytes(cls, blob: bytes) -> "SsnDatabase":
         if len(blob) > MAX_DB_BYTES:
             raise ParseError(f"compressed SSN database is larger than {MAX_DB_BYTES:#x} bytes")
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(blob), mode="rb") as stream:
-                text = stream.read(MAX_DB_BYTES + 1)
-        except (OSError, EOFError, zlib.error, struct.error, ValueError) as exc:
-            raise ParseError(f"invalid gzip data: {exc}") from None
-        if len(text) > MAX_DB_BYTES:
-            raise ParseError(f"decompressed SSN database exceeds {MAX_DB_BYTES:#x} bytes")
-        return cls.from_json_bytes(text)
+        return cls.from_json_bytes(_gunzip_capped(blob, MAX_DB_BYTES))
 
     @classmethod
     def from_bytes(cls, blob: bytes) -> "SsnDatabase":
         """Parse gzip-compressed or plain JSON (detected by the gzip magic)."""
         blob = bytes(blob)
-        return cls.from_gzip_bytes(blob) if blob[:2] == b"\x1f\x8b" else cls.from_json_bytes(blob)
-
-    @classmethod
-    def load(cls, path: Union[str, Path]) -> "SsnDatabase":
-        source = Path(path)
-        if source.stat().st_size > MAX_DB_BYTES:
-            raise ParseError(f"{source.name} is larger than {MAX_DB_BYTES:#x} bytes")
-        return cls.from_bytes(source.read_bytes())
+        return cls.from_gzip_bytes(blob) if blob[:2] == _GZIP_MAGIC else cls.from_json_bytes(blob)
 
 
 def merge_tables(tables: Union[SsnDatabase, Mapping[str, Mapping[int, str]],
@@ -389,13 +405,12 @@ def merge_tables(tables: Union[SsnDatabase, Mapping[str, Mapping[int, str]],
     return merged
 
 
-_DEFAULT_CACHE: Dict[str, SsnDatabase] = {}
-
-
 def load_default_database() -> SsnDatabase:
-    """The bundled database (``data/ssn_default.json.gz``); each call returns an independent copy."""
-    cached = _DEFAULT_CACHE.get("db")
-    if cached is None:
-        cached = SsnDatabase.load(DEFAULT_DATABASE_PATH)
-        _DEFAULT_CACHE["db"] = cached
-    return cached.copy()
+    """An empty :class:`SsnDatabase`: no SSN table is bundled with the plugin.
+
+    SSN tables are built at run time from the ``ntdll.dll`` / ``win32u.dll`` files the user
+    provides (:func:`.syscall_dll.analyze_syscall_dll`) or loaded from database files the user
+    wrote.  This function only keeps callers of the earlier core API working; each call returns
+    a new, independent database and reads no file.
+    """
+    return SsnDatabase()

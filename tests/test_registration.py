@@ -94,7 +94,7 @@ def test_registered_actions_work_through_the_wrappers(unload):
     show = commands["Syscall Resolver\\Show SSN Database"]
     bv = bn.BinaryView(b"\x90" * 16, start=0x1000)
     assert show["is_valid"](bv) is True and show["is_valid"](None) is False
-    text = show["action"](bv)
-    assert text.startswith("# SSN database") and bn.REPORTS
+    task = show["action"](bv)  # the work runs in a background task (synchronous in the fake)
+    assert task.text.startswith("# SSN database") and bn.REPORTS
     scan = commands["Syscall Resolver\\Scan Current Function"]
     assert scan["is_valid"](None, None) is False

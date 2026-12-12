@@ -51,6 +51,21 @@ def test_results_markdown_and_plaintext():
     assert "0 findings (none)" in empty and "|" not in empty
 
 
+def test_untrusted_names_cannot_inject_markdown():
+    md = R.results_markdown([result()], title="Scan: [x](http://e) <b>", context=["function [y](http://e) `z` *w*"])
+    assert "[x](" not in md and "<b" not in md and "[y](" not in md
+    assert md.startswith("# Scan: \\[x\\](http://e) &lt;b&gt;\n")
+    assert "- function \\[y\\](http://e) \\`z\\` \\*w\\*" in md
+    assert "| 0x140001000 | direct | 0x18 | NtAllocateVirtualMemory | 0.95 | syscall |" in md  # rows unchanged
+    db = SsnDatabase()
+    db.add_table("b1-x64", {1: "NtA"}, source="[s](http://e) <img src=x>")
+    text = R.database_markdown(db)
+    assert "[s](" not in text and "<img" not in text
+    assert "| b1-x64 | x64 | 1 | \\[s\\](http://e) &lt;img src=x&gt; |" in text
+    # '&' is encoded too, so text that already looks like a character reference is shown as written.
+    assert R.results_markdown([], title="a&b &lt;c> \\<d").startswith("# a&amp;b &amp;lt;c&gt; \\\\&lt;d\n")
+
+
 def test_report_row_cap(monkeypatch):
     monkeypatch.setattr(R, "MAX_REPORT_ROWS", 1)
     rows = [result(), result(address=1)]
