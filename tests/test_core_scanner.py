@@ -101,3 +101,31 @@ def test_resolve_stubs_directly():
     single = resolve_stub(SyscallStub(0, 0x18, "unknown-kind", b"\x00"), db)
     assert (single.names, single.confidence) == ([], 1.0)
     assert isinstance(single, ResolvedSyscall)
+
+
+def test_scan_looks_each_ssn_up_once_and_shares_the_name_lists():
+    # Regression: every stub re-ran SsnDatabase.resolve (a walk over every selected build) and copied
+    # every candidate name and agreeing build id, so a scan cost O(stubs x builds) time and memory.
+    db = SsnDatabase()
+    for b in range(64):
+        db.add_table(f"10.0.{b}.1-x64", {s: f"Nt{b:03d}_{s:02d}" for s in range(4)})
+    calls = []
+    real_resolve = db.resolve
+
+    def counting_resolve(*args, **kwargs):
+        calls.append(args)
+        return real_resolve(*args, **kwargs)
+
+    db.resolve = counting_resolve
+    data = b"".join(x64_stub_win10(i % 4) for i in range(200))
+    results = scan_syscalls(data, "x64", db, base=0x1000)
+    assert len(results) == 200 and len(calls) == 4
+    assert len(results[0].names) == 64 and len(results[0].builds) == 1
+    assert results[0].names is results[4].names and results[0].builds is results[4].builds
+    db.resolve = real_resolve
+    expected = [resolve_stub(stub, db, None, 0x1000) for stub in detect_stubs(data, "x64", base=0x1000)]
+    assert results == expected  # the same findings as resolving each stub on its own
+    calls.clear()
+    db.resolve = counting_resolve
+    again = resolve_stubs(detect_stubs(data, "x64"), db, base=0x1000)
+    assert again == expected and len(calls) == 4

@@ -44,7 +44,8 @@ x64
 x86
   ``sysenter``
       ``mov eax, SSN; [mov edx, esp]; sysenter``, the same reached through a
-      ``call`` to a ``sysenter`` helper, and ``mov edx, 7FFE0300h; call [edx]``.
+      ``call`` to a ``sysenter`` helper, and ``mov edx, 7FFE0300h; call [edx]``
+      (or ``call edx``, the XP RTM/SP1 form).
   ``int2e``
       ``mov eax, SSN; [lea edx, [esp+4]]; int 2Eh``.
   ``wow64``
@@ -634,32 +635,71 @@ def _signature_compare_clusters(data: bytes) -> Iterator[Tuple[int, int]]:
             counts.clear()
 
 
+def _is_ssn_extraction(data: bytes, m: "re.Match[bytes]") -> bool:
+    """Whether the :data:`_EXTRACT_CANDIDATE` match ``m`` reads a stub's SSN bytes."""
+    p = m.start()
+    op = data[p]
+    if op == 0x0F:
+        wide = data[p + 1] == 0xB7
+        decoded = _modrm(data, p + 2)
+        wanted = (4,) if wide else (4, 5)
+        return bool(decoded and decoded[1] == 1 and decoded[4] in wanted)
+    if op == 0x8A:
+        decoded = _modrm(data, p + 1)
+        return bool(decoded and decoded[1] == 1 and decoded[4] in (4, 5))
+    if op == 0x66:
+        decoded = _modrm(data, m.end())
+        return bool(decoded and decoded[1] == 1 and decoded[4] == 4)
+    # 0x80: cmp byte ptr [reg+6/7], 0
+    decoded = _modrm(data, p + 1)
+    if decoded and decoded[1] == 1 and decoded[2] == 7 and decoded[4] in (6, 7):
+        imm_at = p + 1 + decoded[0]
+        return imm_at < len(data) and data[imm_at] == 0
+    return False
+
+
 def _ssn_extraction_evidence(data: bytes, lo: int, hi: int) -> bool:
     """Reads of a stub's SSN bytes: ``[reg+4]``/``[reg+5]`` loads or ``cmp byte [reg+6/7], 0``."""
-    for m in _EXTRACT_CANDIDATE.finditer(data, lo, hi):
-        p = m.start()
-        op = data[p]
-        if op == 0x0F:
-            wide = data[p + 1] == 0xB7
-            decoded = _modrm(data, p + 2)
-            wanted = (4,) if wide else (4, 5)
-            if decoded and decoded[1] == 1 and decoded[4] in wanted:
+    return any(_is_ssn_extraction(data, m) for m in _EXTRACT_CANDIDATE.finditer(data, lo, hi))
+
+
+class _ExtractionEvidence:
+    """:func:`_ssn_extraction_evidence` for windows whose ``lo`` never decreases, each byte decoded once.
+
+    Re-scanning the overlapping window of every resolver candidate costs O(candidates x window) on
+    crafted input; this walks :data:`_EXTRACT_CANDIDATE` matches forward once instead.  The answers are
+    the same: no alternative of the pattern can start on a byte that an earlier match consumed (``B6``,
+    ``B7``, ``40``-``4F``, ``8B``), so a match found by a scan from any earlier offset is the match a
+    scan from ``lo`` finds, and a match a window cuts off at ``hi`` is excluded by its end.
+    """
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._matches: Optional[Iterator["re.Match[bytes]"]] = None
+        self._next = 0  # every match starting before this offset has been examined
+        self._hits: Deque[Tuple[int, int]] = deque()  # (start, end) of examined SSN reads, ascending
+
+    def __call__(self, lo: int, hi: int) -> bool:
+        while self._hits and self._hits[0][0] < lo:
+            self._hits.popleft()
+        if self._next < lo:  # skip the bytes between windows instead of decoding them
+            self._matches, self._next = _EXTRACT_CANDIDATE.finditer(self._data, lo), lo
+        elif self._matches is None:
+            self._matches = _EXTRACT_CANDIDATE.finditer(self._data, self._next)
+        while self._next < hi:
+            m = next(self._matches, None)
+            if m is None:
+                self._next = len(self._data) + 1
+                break
+            self._next = m.start() + 1
+            if _is_ssn_extraction(self._data, m):
+                self._hits.append((m.start(), m.end()))
+        for start, end in self._hits:
+            if start >= hi:
+                break
+            if end <= hi:
                 return True
-        elif op == 0x8A:
-            decoded = _modrm(data, p + 1)
-            if decoded and decoded[1] == 1 and decoded[4] in (4, 5):
-                return True
-        elif op == 0x66:
-            decoded = _modrm(data, m.end())
-            if decoded and decoded[1] == 1 and decoded[4] == 4:
-                return True
-        else:  # 0x80: cmp byte ptr [reg+6/7], 0
-            decoded = _modrm(data, p + 1)
-            if decoded and decoded[1] == 1 and decoded[2] == 7 and decoded[4] in (6, 7):
-                imm_at = p + 1 + decoded[0]
-                if imm_at < len(data) and data[imm_at] == 0:
-                    return True
-    return False
+        return False
 
 
 def _neighbour_walk_evidence(data: bytes, lo: int, hi: int) -> bool:
@@ -719,11 +759,12 @@ def _find_hells_gate(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]
     candidates.sort()
     found: List[SyscallStub] = []
     last_reported = -_HG_AFTER
+    extraction_evidence = _ExtractionEvidence(data)  # candidates are sorted, so every lo is >= the last
     for start, end, how in candidates:
         if start < last_reported + _HG_AFTER:
             continue
         lo, hi = max(0, start - _HG_BEFORE), min(len(data), start + _HG_AFTER)
-        if not _ssn_extraction_evidence(data, lo, hi):
+        if not extraction_evidence(lo, hi):
             continue
         evidence = [how, "reads the SSN bytes of a stub"]
         walks = _neighbour_walk_evidence(data, lo, hi)
@@ -773,10 +814,15 @@ def _x86_transfer(data: bytes, i: int, follow_call: bool = True) -> Optional[Tup
         return KIND_WOW64, 7, 0.85, "call dword ptr fs:[0C0h]"
     if 0 <= i and i + 7 <= n and data[i] == 0xBA:
         imm = _u32(data, i + 1)
+        if imm == _KUSD_SYSTEMCALL:
+            # Native x86 ntdll: XP SP2+ calls through the pointer, XP RTM/SP1 calls the code at 7FFE0300h.
+            if data.startswith(b"\xff\x12", i + 5):
+                return KIND_SYSENTER, 7, 0.8, "call dword ptr [7FFE0300h] (SharedUserData!SystemCall)"
+            if data.startswith(b"\xff\xd2", i + 5):
+                return KIND_SYSENTER, 7, 0.8, "mov edx, 7FFE0300h; call edx (SharedUserData!SystemCall)"
+            return None
         if data.startswith(b"\xff\xd2", i + 5):
             return KIND_WOW64, 7, 0.85, f"mov edx, {imm:#x}; call edx"
-        if imm == _KUSD_SYSTEMCALL and data.startswith(b"\xff\x12", i + 5):
-            return KIND_SYSENTER, 7, 0.8, "call dword ptr [7FFE0300h] (SharedUserData!SystemCall)"
         return None
     if follow_call and 0 <= i and i + 5 <= n and data[i] == 0xE8:
         target = i + 5 + _s32(data, i + 1)

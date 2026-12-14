@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from typing import Iterable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Optional, Sequence
 
 from .scanner import ResolvedSyscall
 from .ssn_table import TABLE_ARCHES, SsnDatabase
@@ -82,6 +82,31 @@ def _untrusted(text: str) -> str:
     return _MARKDOWN_SYNTAX.sub(_escape_syntax, _cell(text))
 
 
+#: Width budgets (characters) of the lists a report cell joins; a database can give one SSN a
+#: different name in each of thousands of builds, which would otherwise make every row megabytes long.
+_NAMES_CELL = 512
+_BUILDS_PER_NAME = 512
+_AMBIGUITY_CELL = 4096
+
+
+def _join_capped(items: Sequence[str], limit: int, separator: str = ", ",
+                 render: Callable[[str], str] = str) -> str:
+    """``separator.join(map(render, items))``, stopped before it passes ``limit`` characters with
+    ``... (+N more)``.
+
+    The first item is always kept.  Only the items up to the cut are rendered and joined, so the
+    cost is bounded by ``limit`` and not by the length of ``items``.
+    """
+    kept: List[str] = []
+    size = -len(separator)
+    for item in map(render, items):
+        size += len(separator) + len(item)
+        if kept and size > limit:
+            return f"{separator.join(kept)}{separator}... (+{len(items) - len(kept)} more)"
+        kept.append(item)
+    return separator.join(kept)
+
+
 def _rows(results: Sequence[ResolvedSyscall]) -> List[List[str]]:
     rows = []
     for r in results[:MAX_REPORT_ROWS]:
@@ -89,7 +114,7 @@ def _rows(results: Sequence[ResolvedSyscall]) -> List[List[str]]:
             f"{r.address:#x}",
             r.kind,
             f"{r.ssn:#x}" if r.ssn_known else "-",
-            ", ".join(r.names) if r.names else "-",
+            _join_capped(r.names, _NAMES_CELL) if r.names else "-",
             f"{r.confidence:.2f}",
             r.detail,
         ])
@@ -144,7 +169,8 @@ def database_markdown(db: SsnDatabase, *, max_ambiguities: int = 200) -> str:
         lines += ["", f"## Ambiguous SSNs ({arch} numbering): {len(ambiguous)}", "", "| SSN | Names (builds) |",
                   "|---|---|"]
         for ssn, names in list(ambiguous.items())[:max_ambiguities]:
-            text = "; ".join(f"{name} ({', '.join(builds)})" for name, builds in names.items())
+            text = _join_capped(list(names), _AMBIGUITY_CELL, "; ",
+                                lambda name, names=names: f"{name} ({_join_capped(names[name], _BUILDS_PER_NAME)})")
             lines.append(f"| {ssn:#x} | {_cell(text)} |")
         if len(ambiguous) > max_ambiguities:
             lines.append(f"\nOnly the first {max_ambiguities} ambiguous SSNs are listed.")

@@ -24,7 +24,7 @@ packages.
 | `hooked` | x64 | a slot in an array of ntdll-style stubs whose start was overwritten by `jmp rel32`, `jmp [rip+X]`, `mov rax/r11, imm64; jmp`, `push imm32; ret` or a jump after `mov r10, rcx` / `mov eax, SSN`, while the original `syscall` is still in the slot | inferred from clean neighbouring stubs (the Halo's Gate idea); the stride is learned from the array |
 | `dynamic` | x64 | `mov r10, rcx` + `syscall` where EAX is not an immediate (Hell's Gate `HellDescent`, SysWhispers2-style stubs) | not known statically |
 | `hells_gate` | x64 | the `4C 8B D1 B8` stub signature as the immediate of a `cmp`/`mov`/`push`, or as four byte compares, next to reads of a stub's SSN bytes (`[reg+4]`, `[reg+5]`, `cmp byte [reg+6/7], 0`); hook checks (`cmp byte [..], 0E9h`) or 0x20-stride arithmetic raise the score | not known statically |
-| `sysenter` | x86 | `mov eax, SSN; [mov edx, esp]; sysenter`, the same through a `call` to a sysenter helper, and `mov edx, 7FFE0300h; call [edx]` | immediate |
+| `sysenter` | x86 | `mov eax, SSN; [mov edx, esp]; sysenter`, the same through a `call` to a sysenter helper, and `mov edx, 7FFE0300h; call [edx]` (or `call edx`) | immediate |
 | `int2e` | x86 | `mov eax, SSN; [lea edx, [esp+4]]; int 2Eh` (also through a `call`) | immediate |
 | `wow64` | x86 | `mov eax, imm32; mov edx, imm32; call edx` (Windows 10/11 WoW64 ntdll) or `call dword ptr fs:[0C0h]` | low 16 bits of the immediate |
 
@@ -63,9 +63,11 @@ Until a table is added, findings are reported with their SSN but without a
 name, and the scan report says how to add a table.
 
 **Confidence** is the pattern score of the stub (0.6 to 0.95) multiplied by
-the share of the selected builds that agree on the first name. An SSN that no
+the share of the selected builds that define this SSN and agree on the first
+name. An SSN that no
 table defines is multiplied by 0.5. It is a ranking value, not a probability.
-When builds disagree, all candidate names are listed, most common first.
+When builds disagree, all candidate names are listed, most common first (the
+report shortens a list longer than 512 characters to `... (+N more)`).
 
 ## What a scan changes
 

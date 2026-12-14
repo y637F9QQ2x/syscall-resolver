@@ -231,7 +231,9 @@ def read_regular_file(path: str, limit: int) -> bytes:
             if info.st_size > limit:
                 raise ParseError(f"{name} is larger than {limit:#x} bytes")
             blob = stream.read(limit + 1)
-    except OSError as exc:
+    except ParseError:
+        raise  # our own size / not-a-regular-file errors keep their original message
+    except (OSError, ValueError) as exc:  # ValueError: embedded NUL, or a path too long for Windows
         raise ParseError(f"cannot read {path}: {exc}") from None
     if len(blob) > limit:
         raise ParseError(f"{name} is larger than {limit:#x} bytes")

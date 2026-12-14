@@ -669,3 +669,24 @@ def test_validity_checks_never_raise():
         else:
             assert wrapped(None) is False and wrapped(x64) is True
     assert plugin._can_scan_view(arm) is False and plugin._can_scan_view(unknown) is True
+
+
+def test_database_path_with_an_embedded_nul_is_skipped(tmp_path):
+    # Regression: one invalid databasePaths entry raised ValueError and aborted every scan.
+    extra = SsnDatabase()
+    extra.add_table("extra-build-x64", {0x777: "NtFromExtraFile"})
+    (tmp_path / "extra.json").write_bytes(extra.to_json_bytes())
+    setting("databasePaths", ["bad\x00name.json", str(tmp_path / "extra.json")])
+    task = plugin.scan_view(sample_view())
+    assert task.completed
+    assert next(r for r in task.results if r.address == BASE + 0x100).names == ["NtFromExtraFile"]
+    assert any(text.startswith("skipping SSN database bad") for text in logs("warn"))
+
+
+def test_min_confidence_documentation_matches_the_computation():
+    # The agreement divides by the selected builds that DEFINE the SSN, not by every known build.
+    description = dict(plugin.SETTINGS)["minConfidence"]["description"]
+    assert "known builds" not in description
+    assert "selected builds that define this SSN" in description
+    readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
+    assert "the share of the selected builds that define this SSN and agree on the first name" in readme

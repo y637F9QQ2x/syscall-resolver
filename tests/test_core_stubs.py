@@ -643,3 +643,56 @@ def test_every_regex_search_covers_one_window_and_the_reach(monkeypatch):
     for name, (recorder, reach) in recorders.items():
         assert max(recorder.spans) <= 4096 + reach - 1, name
         assert len(recorder.spans) >= len(data) // 4096, name
+
+
+def test_xp_rtm_call_edx_through_shared_user_data_is_native_sysenter():
+    # Regression: 'mov edx, 7FFE0300h; call edx' (native XP RTM/SP1 ntdll) was classified as WoW64,
+    # because 'call edx' was tested before the SharedUserData!SystemCall immediate.
+    stub = S.match_stub_at(bytes.fromhex("b825000000ba0003fe7fffd2c20c00"), 0, "x86")
+    assert stub is not None and (stub.kind, stub.ssn) == ("sysenter", 0x25)
+    assert "SharedUserData!SystemCall" in stub.detail
+    sp2 = S.match_stub_at(bytes.fromhex("b825000000ba0003fe7fff12c20c00"), 0, "x86")
+    assert sp2 is not None and sp2.kind == "sysenter"
+    wow = S.match_stub_at(bytes.fromhex("b825000000ba3012406bffd2c20800"), 0, "x86")
+    assert wow is not None and wow.kind == "wow64"  # any other call edx target stays WoW64
+    assert S.match_stub_at(bytes.fromhex("b825000000ba0003fe7f90c3"), 0, "x86") is None
+
+
+class _CountingPattern:
+    """Stands in for stubs._EXTRACT_CANDIDATE and counts the matches handed out."""
+
+    def __init__(self, pattern):
+        self.pattern = pattern
+        self.matches = 0
+
+    def finditer(self, *args):
+        for m in self.pattern.finditer(*args):
+            self.matches += 1
+            yield m
+
+
+def test_hells_gate_evidence_is_not_rescanned_per_candidate(monkeypatch):
+    # Regression: every unreported resolver candidate re-decoded its whole 224-byte window, so crafted
+    # bytes cost O(candidates x window) with no cancellation point (about 10 s per 1 MiB region).
+    data = (b"\x3c\x4c\x3c\x8b\x3c\xd1\x3c\xb8\x80\x80\x80\x80" * 4000)
+    total = sum(1 for _ in S._EXTRACT_CANDIDATE.finditer(data))
+    counter = _CountingPattern(S._EXTRACT_CANDIDATE)
+    monkeypatch.setattr(S, "_EXTRACT_CANDIDATE", counter)
+    assert [s for s in S.detect_stubs(data, "x64") if s.kind == S.KIND_HELLS_GATE] == []
+    assert counter.matches <= total + 16
+
+
+def test_hells_gate_evidence_index_matches_the_window_scan():
+    # The forward index must answer exactly like _ssn_extraction_evidence on each window.
+    rng = random.Random(0x5EED)
+    alphabet = bytes((0x0F, 0xB6, 0xB7, 0x8A, 0x66, 0x41, 0x8B, 0x80, 0x78, 0x7A, 0x46, 0x44, 0x45, 0x06, 0x07,
+                      0x00, 0x04, 0x05, 0x4C, 0xD1, 0xB8, 0x3C, 0x90))
+    for _ in range(300):
+        data = bytes(rng.choice(alphabet) for _ in range(rng.randrange(1, 400)))
+        index = S._ExtractionEvidence(data)
+        lo = 0
+        while lo < len(data):
+            hi = min(len(data), lo + rng.randrange(0, 40))
+            assert index(lo, hi) == S._ssn_extraction_evidence(data, lo, hi), (data.hex(), lo, hi)
+            lo += rng.randrange(0, 30) if rng.random() < 0.8 else rng.randrange(30, 200)
+    assert S._ExtractionEvidence(b"")(0, 0) is False

@@ -476,3 +476,25 @@ def test_messages_and_reports():
     A.show_report(None, "title", "# md", "plain")
     assert [(r[0], r[1], r[2], r[3]) for r in bn.REPORTS] == [(bv, "title", "# md", "plain"),
                                                               (None, "title", "# md", "plain")]
+
+
+def test_read_regular_file_turns_invalid_paths_into_parse_errors():
+    # Regression: os.stat raises ValueError (not OSError) for an embedded NUL or a path too long for
+    # Windows, which escaped the documented ParseError contract.
+    with pytest.raises(ParseError, match="cannot read"):
+        A.read_regular_file("a\x00b.json", 1 << 20)
+
+
+def test_read_regular_file_keeps_its_own_messages(tmp_path):
+    # ParseError subclasses ValueError: the invalid-path handler must not re-wrap the size and
+    # not-a-regular-file errors raised inside the same try block.
+    path = tmp_path / "big.json"
+    path.write_bytes(b" " * 100)
+    with pytest.raises(ParseError) as info:
+        A.read_regular_file(str(path), 0x10)
+    assert str(info.value) == "big.json is larger than 0x10 bytes"
+    folder = tmp_path / "srt"
+    folder.mkdir()
+    with pytest.raises(ParseError) as info:
+        A.read_regular_file(str(folder), 1 << 20)
+    assert str(info.value) == "srt is not a regular file"

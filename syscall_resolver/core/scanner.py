@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from .reader import BytesLike
 from .ssn_table import SsnDatabase
@@ -84,22 +84,28 @@ def select_builds(db: SsnDatabase, build: Optional[str]) -> Optional[List[str]]:
     return matched
 
 
-def resolve_stub(stub: SyscallStub, db: SsnDatabase, builds: Optional[List[str]] = None,
-                 base: int = 0) -> ResolvedSyscall:
-    names: List[str] = []
-    agreeing: List[str] = []
-    factor = 1.0
-    table_arch: Optional[str] = None
+_Lookup = Tuple[List[str], List[str], float, Optional[str]]
+
+
+def _lookup(stub: SyscallStub, db: SsnDatabase, builds: Optional[List[str]]) -> _Lookup:
+    """``(names, agreeing builds, agreement factor, table arch)`` for ``stub``."""
     if stub.ssn_known and stub.kind in TABLE_ARCH_FOR_KIND:
-        factor = UNRESOLVED_FACTOR
         for arch in TABLE_ARCH_FOR_KIND[stub.kind]:
             resolution = db.resolve(stub.ssn, arch=arch, builds=builds)
             if resolution.names:
                 names = list(resolution.names)
-                agreeing = list(resolution.support[names[0]])
-                factor = resolution.agreement
-                table_arch = arch
-                break
+                return names, list(resolution.support[names[0]]), resolution.agreement, arch
+        return [], [], UNRESOLVED_FACTOR, None
+    return [], [], 1.0, None
+
+
+def resolve_stub(stub: SyscallStub, db: SsnDatabase, builds: Optional[List[str]] = None,
+                 base: int = 0) -> ResolvedSyscall:
+    return _resolved(stub, _lookup(stub, db, builds), base)
+
+
+def _resolved(stub: SyscallStub, lookup: _Lookup, base: int) -> ResolvedSyscall:
+    names, agreeing, factor, table_arch = lookup
     return ResolvedSyscall(
         offset=stub.offset,
         ssn=stub.ssn,
@@ -120,11 +126,30 @@ def _builds_to_consult(db: SsnDatabase, build: Optional[str]) -> List[str]:
     return db.builds() if selected is None else selected
 
 
+def _resolve_all(stubs: Iterable[SyscallStub], db: SsnDatabase, builds: List[str], base: int,
+                 min_confidence: float) -> List[ResolvedSyscall]:
+    """:func:`resolve_stub` for every stub, looking each (kind, SSN) up once.
+
+    A database lookup walks every selected build, so repeating it per stub made a scan cost
+    O(stubs x builds).  Findings that share a (kind, SSN) also share their ``names`` and ``builds``
+    lists instead of each holding a copy of every candidate name and build id; treat them as read-only.
+    """
+    memo: Dict[Tuple[str, int], _Lookup] = {}
+    results: List[ResolvedSyscall] = []
+    for stub in stubs:
+        key = (stub.kind, stub.ssn)
+        lookup = memo.get(key)
+        if lookup is None:
+            lookup = memo[key] = _lookup(stub, db, builds)
+        result = _resolved(stub, lookup, base)
+        if result.confidence >= min_confidence:
+            results.append(result)
+    return results
+
+
 def resolve_stubs(stubs: Iterable[SyscallStub], db: SsnDatabase, build: Optional[str] = None, *, base: int = 0,
                   min_confidence: float = 0.0) -> List[ResolvedSyscall]:
-    builds = _builds_to_consult(db, build)
-    results = (resolve_stub(stub, db, builds, base) for stub in stubs)
-    return [r for r in results if r.confidence >= min_confidence]
+    return _resolve_all(stubs, db, _builds_to_consult(db, build), base, min_confidence)
 
 
 def scan_syscalls(data: BytesLike, arch: str, db: SsnDatabase, build: Optional[str] = None, *, base: int = 0,
@@ -139,5 +164,4 @@ def scan_syscalls(data: BytesLike, arch: str, db: SsnDatabase, build: Optional[s
     """
     builds = _builds_to_consult(db, build)
     stubs = detect_stubs(data, arch, base=base, recover_hooked=recover_hooked, find_resolvers=find_resolvers)
-    results = (resolve_stub(stub, db, builds, base) for stub in stubs)
-    return [r for r in results if r.confidence >= min_confidence]
+    return _resolve_all(stubs, db, builds, base, min_confidence)

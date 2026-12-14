@@ -90,3 +90,42 @@ def test_database_markdown():
     both = R.database_markdown(db)
     assert "## Ambiguous SSNs (x64 numbering): 2" in both and "## Ambiguous SSNs (wow64 numbering): 1" in both
     assert "Only the first" not in both
+
+
+def _flooded_database(builds=300, ssns=3):
+    db = SsnDatabase()
+    for b in range(builds):
+        db.add_table(f"10.0.{b:05d}.1-x64-padding-padding-padding",
+                     {s: f"N{b:04d}_{s:02d}".ljust(250, "x") for s in range(ssns)})
+    return db
+
+
+def test_report_rows_cap_the_candidate_name_list():
+    # Regression: each row joined every candidate name, so a database naming one SSN differently in
+    # thousands of builds made results_markdown/results_plaintext gigabytes long.
+    names = [f"N{b:04d}".ljust(250, "x") for b in range(4096)]
+    results = [ResolvedSyscall(i * 16, 1, names, "direct", 0.1, address=0x1000 + i * 16) for i in range(50)]
+    for render in (R.results_markdown, R.results_plaintext):
+        text = render(results)
+        assert len(text) < 50 * 1024, render.__name__
+        assert names[0] in text and names[1] in text and names[2] not in text
+        assert "... (+4094 more)" in text
+    short = [ResolvedSyscall(0, 1, ["NtA", "NtB", "NtC"], "direct", 0.5)]
+    assert "| NtA, NtB, NtC |" in R.results_markdown(short)  # short lists are unchanged
+    assert R._join_capped(["a" * 600], 10) == "a" * 600  # the first item is always kept
+
+
+def test_database_markdown_caps_build_and_name_lists():
+    # Regression: every ambiguous row listed every build id of every name (tens of MB of Markdown).
+    db = _flooded_database()
+    text = R.database_markdown(db)
+    rows = [line for line in text.splitlines() if line.startswith("| 0x")]
+    assert len(rows) == 3
+    assert all(len(row) < 5000 for row in rows)
+    assert all("more)" in row for row in rows)
+    assert len(text) < 120 * 1024
+    small = SsnDatabase()
+    small.add_table("b1-x64", {1: "NtOne"})
+    small.add_table("b2-x64", {1: "NtTwo"})
+    small.add_table("b3-x64", {1: "NtTwo"})
+    assert "| 0x1 | NtOne (b1-x64); NtTwo (b2-x64, b3-x64) |" in R.database_markdown(small)

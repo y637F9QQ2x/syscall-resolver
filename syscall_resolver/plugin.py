@@ -72,7 +72,8 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "maxValue": 1,
         "precision": 2,
         "description": ("Findings with a lower confidence (0-1) are neither annotated nor reported. Confidence is "
-                        "the pattern score multiplied by the share of known builds that agree on the name, so "
+                        "the pattern score multiplied by the share of the selected builds that define this SSN "
+                        "and agree on the first name, so "
                         "an SSN whose name differs between builds scores lower; 0 keeps every finding."),
     }),
     ("executableOnly", {
