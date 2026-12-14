@@ -557,19 +557,24 @@ def test_hooked_recovery_time_is_linear():
     # Regression: replacing recovered stubs with list.index() made this input take minutes (quadratic).
     import time
 
+    # The ratio is taken over CPU time (time.process_time) rather than wall-clock time: CPU time counts only
+    # this process's own work, so a parallel test run or a busy machine cannot stretch one measurement
+    # against the other and fake a super-linear ratio.
     small = hooked_array(8_000)
-    started = time.perf_counter()
+    started = time.process_time()
     S.detect_stubs(small, find_resolvers=False)
-    small_time = time.perf_counter() - started
+    small_time = time.process_time() - started
     slots = 32_000
     data = hooked_array(slots)
-    started = time.perf_counter()
+    started = time.process_time()
+    wall_started = time.perf_counter()
     found = S.detect_stubs(data, find_resolvers=False)
-    large_time = time.perf_counter() - started
+    wall_time = time.perf_counter() - wall_started
+    large_time = time.process_time() - started
     # Four times the input costs about four times the time; the quadratic regression cost about 16 times.
     assert large_time < 8 * small_time + 2 and large_time < 60, (small_time, large_time)
     if PERF:
-        assert large_time < 8  # opt-in benchmark bound
+        assert wall_time < 8  # opt-in wall-clock benchmark bound
     assert [(s.offset, s.ssn) for s in found] == [(i * 32, i % 0x10000) for i in range(slots)]
     assert sum(s.kind == "hooked" for s in found) == slots - 3 * 63
 
