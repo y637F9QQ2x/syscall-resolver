@@ -631,11 +631,17 @@ def load_table_command(bv) -> Optional[LoadTableTask]:
 
 def export_database_command(bv) -> Optional[ExportDatabaseTask]:
     """Command: write the merged database (extra database files + session tables) to a file."""
-    path = adapter.ask_save_path("Export SSN database", EXPORT_FILTER, "ssn-database.json.gz")
-    if path is None:
+    chosen = adapter.ask_save_path("Export SSN database", EXPORT_FILTER, "ssn-database.json.gz")
+    if chosen is None:
         return None
+    path = chosen
     if not path.lower().endswith((".json", ".gz")):
         path += ".json.gz"
+    # The save dialog only confirmed overwriting the name it returned, not the one with .json.gz appended.
+    if path != chosen and adapter.path_exists(path) and not adapter.ask_yes_no(
+            MENU, f"{path} already exists. Replace it?"):
+        adapter.log("info", f"export cancelled: {path} already exists and was kept")
+        return None
     task = ExportDatabaseTask(bv, path)
     task.start()
     return task

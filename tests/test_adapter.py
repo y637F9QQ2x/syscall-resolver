@@ -467,6 +467,17 @@ def test_prompts():
         assert A.ask_choice("arch", "title", ["x64", "x86"]) == expected
 
 
+def test_yes_no_question_and_path_exists(tmp_path):
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    assert A.ask_yes_no("t", "replace?") is True
+    assert A.ask_yes_no("t", "replace?") is False
+    assert A.ask_yes_no("t", "replace?") is False  # the default OK answer of the fake is not Yes
+    assert {m[2:] for m in bn.MESSAGES} == {(bn.MessageBoxButtonSet.YesNoButtonSet, bn.MessageBoxIcon.QuestionIcon)}
+    (tmp_path / "there").write_bytes(b"x")
+    assert A.path_exists(str(tmp_path / "there")) and not A.path_exists(str(tmp_path / "missing"))
+
+
 def test_messages_and_reports():
     A.show_message("t", "text", error=True)
     A.show_message("t", "info")

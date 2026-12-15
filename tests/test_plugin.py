@@ -635,6 +635,40 @@ def test_export_dialog_gets_a_file_filter(tmp_path):
     assert default_name == "ssn-database.json.gz"
 
 
+def test_export_asks_before_replacing_the_file_the_suffix_names(tmp_path):
+    # Regression (issue #1): typing "notes" wrote notes.json.gz, and the .json.gz suffix was appended after
+    # the save dialog's overwrite check, so an existing notes.json.gz was replaced without a prompt.
+    plugin._add_session_table("lab-build-x64", {5: "NtLabOnly"}, arch="x64", source="")
+    victim = tmp_path / "notes.json.gz"
+    victim.write_bytes(b"important unrelated data")
+    selected = str(tmp_path / "notes")
+    bn.queue_response("get_save_filename_input", selected)
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.NoButton)
+    assert plugin.export_database_command(None) is None
+    assert victim.read_bytes() == b"important unrelated data"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.json.gz"]
+    [(title, text, buttons, icon)] = bn.MESSAGES
+    assert (title, text) == ("Syscall Resolver", f"{victim} already exists. Replace it?")
+    assert (buttons, icon) == (bn.MessageBoxButtonSet.YesNoButtonSet, bn.MessageBoxIcon.QuestionIcon)
+    assert any(text == f"export cancelled: {victim} already exists and was kept" for text in logs("info"))
+    # Closing the box without answering Yes keeps the file as well.
+    bn.queue_response("get_save_filename_input", selected)
+    assert plugin.export_database_command(None) is None and victim.read_bytes() == b"important unrelated data"
+    # Answering Yes replaces it.
+    bn.queue_response("get_save_filename_input", selected)
+    bn.queue_response("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    task = plugin.export_database_command(None)
+    assert task.path == str(victim) and SsnDatabase.from_bytes(victim.read_bytes()) == plugin.session_database()
+    assert len(bn.MESSAGES) == 3
+    # No question when the dialog returned the final name itself (its own overwrite check covered it)
+    # or when nothing has the final name yet.
+    bn.queue_response("get_save_filename_input", str(victim))
+    assert plugin.export_database_command(None).path == str(victim)
+    bn.queue_response("get_save_filename_input", str(tmp_path / "fresh"))
+    assert plugin.export_database_command(None).path == str(tmp_path / "fresh.json.gz")
+    assert len(bn.MESSAGES) == 3
+
+
 # --------------------------------------------------------------------------- command plumbing
 
 

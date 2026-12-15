@@ -26,12 +26,14 @@ __all__ = [
     "ask_choice",
     "ask_open_path",
     "ask_save_path",
+    "ask_yes_no",
     "dedupe_by_address",
     "function_arch",
     "function_ranges",
     "iter_regions",
     "log",
     "merge_ranges",
+    "path_exists",
     "raw_file_bytes",
     "read_regular_file",
     "show_message",
@@ -130,6 +132,17 @@ def ask_save_path(prompt: str, ext: str = "", default_name: str = "") -> Optiona
 def ask_choice(prompt: str, title: str, choices: Sequence[str]) -> Optional[int]:
     answer = bn.get_choice_input(prompt, title, list(choices))
     return answer if isinstance(answer, int) and 0 <= answer < len(choices) else None
+
+
+def ask_yes_no(title: str, text: str) -> bool:
+    """``True`` only when the user answers Yes (No, closing the box or no UI count as No)."""
+    answer = bn.show_message_box(title, text, bn.MessageBoxButtonSet.YesNoButtonSet, bn.MessageBoxIcon.QuestionIcon)
+    return answer == bn.MessageBoxButtonResult.YesButton
+
+
+def path_exists(path: str) -> bool:
+    """Whether anything (also a dangling link) already has the name ``path``."""
+    return os.path.lexists(path)
 
 
 def show_message(title: str, text: str, *, error: bool = False) -> None:

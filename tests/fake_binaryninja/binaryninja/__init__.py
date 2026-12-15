@@ -351,8 +351,10 @@ def get_choice_input(prompt: str, title: str, choices: List[str]) -> Optional[in
 
 def show_message_box(title: str, text: str, buttons: MessageBoxButtonSet = MessageBoxButtonSet.OKButtonSet,
                      icon: MessageBoxIcon = MessageBoxIcon.InformationIcon) -> MessageBoxButtonResult:
+    """Records the message; the answer is scripted with ``queue_response("show_message_box", ...)`` (default OK)."""
     MESSAGES.append((title, text, buttons, icon))
-    return MessageBoxButtonResult.OKButton
+    queue = RESPONSES.get("show_message_box")
+    return queue.pop(0) if queue else MessageBoxButtonResult.OKButton
 
 
 def show_markdown_report(title: str, contents: str, plaintext: str = "") -> None:
