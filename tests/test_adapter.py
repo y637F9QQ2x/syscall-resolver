@@ -509,3 +509,62 @@ def test_read_regular_file_keeps_its_own_messages(tmp_path):
     with pytest.raises(ParseError) as info:
         A.read_regular_file(str(folder), 1 << 20)
     assert str(info.value) == "srt is not a regular file"
+
+
+# --------------------------------------------------------------------------- unexplained transfer sites
+
+
+def test_code_instruction_starts_keeps_only_decoded_instruction_starts():
+    bv = view()
+    bv.add_fake_function(0x1000, 0x1040, instruction_starts=[0x1000, 0x1003, 0x1010, 0x1012])
+    bv.add_fake_function(0x1080, 0x10A0)  # no instruction list: every address is a start in the fake
+    assert A.code_instruction_starts(bv, [0x1010, 0x1011, 0x1090, 0x10C0, 0x1003]) == [0x1010, 0x1090, 0x1003]
+    assert A.code_instruction_starts(bv, []) == []
+
+
+# --------------------------------------------------------------------------- removing annotations
+
+
+def annotated_view():
+    bv = view(data=b"\x90" * 0x200)
+    func = bv.add_fake_function(0x1000, 0x1100)
+    A.apply_results(bv, [res(0x1000), res(0x1010, names=("NtClose",), ssn=0xF)], rename=False, prototypes=False)
+    A.apply_results(bv, [res(0x1180)], rename=False, prototypes=False)  # outside any function: data comment/tag
+    func.set_comment_at(0x1010, "my note\n" + func.get_comment_at(0x1010))
+    func.set_comment_at(0x1020, "unrelated note")
+    func.add_tag(A.TAG_TYPE_NAME, "a user tag of the same type", 0x1020)
+    bv.create_tag_type("Bookmarks", "B")
+    bv.add_tag(0x1180, "Bookmarks", "[syscall-resolver] looks like ours but another type")
+    return bv, func
+
+
+def test_remove_annotations_removes_only_resolver_lines_and_tags():
+    bv, func = annotated_view()
+    undo_before = bv.undo_groups
+    summary = A.remove_annotations(bv)
+    assert (summary.comments, summary.tags, summary.errors, summary.cancelled) == (3, 3, 0, False)
+    assert func.comments == {0x1000: "", 0x1010: "my note", 0x1020: "unrelated note"}
+    assert bv.comments == {0x1180: ""}
+    assert {addr: [t.data for t in tags] for addr, tags in func.address_tags.items()} == {
+        0x1020: ["a user tag of the same type"]}
+    assert [(addr, tag.type.name) for addr, tag in bv.get_tags()] == [(0x1180, "Bookmarks")]
+    assert bv.undo_groups == undo_before + 1
+    assert A.remove_annotations(bv) == A.RemoveSummary()  # nothing left to remove
+
+
+def test_remove_annotations_can_be_cancelled_and_survives_errors(monkeypatch):
+    monkeypatch.setattr(A, "APPLY_BATCH", 1)
+    bv, func = annotated_view()
+    seen = []
+    summary = A.remove_annotations(bv, should_cancel=lambda: len(seen) >= 2, progress=seen.append)
+    assert summary.cancelled and summary.comments + summary.tags == 2 and seen == [1, 2]
+
+    bv, func = annotated_view()
+
+    def broken(addr, tag, arch=None):
+        raise RuntimeError("tag vanished")
+
+    monkeypatch.setattr(func, "remove_user_address_tag", broken)
+    summary = A.remove_annotations(bv)
+    assert (summary.comments, summary.tags, summary.errors) == (3, 1, 2)
+    assert any("could not remove a tag: tag vanished" in text for level, text, _ in bn.LOG if level == "warn")

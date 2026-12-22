@@ -255,6 +255,15 @@ class SsnDatabase(MappingABC):
         other._info = dict(self._info)
         return other
 
+    def without(self, build_id: str) -> "SsnDatabase":
+        """A copy without the table of ``build_id`` (:class:`KeyError` when the build is unknown)."""
+        if build_id not in self._tables:
+            raise KeyError(build_id)
+        other = self.copy()
+        del other._tables[build_id]
+        del other._info[build_id]
+        return other
+
     # -- queries ------------------------------------------------------------
     @property
     def entry_count(self) -> int:

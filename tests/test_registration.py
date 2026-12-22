@@ -16,6 +16,8 @@ EXPECTED_COMMANDS = {
     "Syscall Resolver\\Load SSN Table From File...": "view",
     "Syscall Resolver\\Export SSN Database...": "view",
     "Syscall Resolver\\Show SSN Database": "view",
+    "Syscall Resolver\\Remove SSN Table From Session...": "view",
+    "Syscall Resolver\\Remove Syscall Resolver Annotations": "view",
 }
 
 

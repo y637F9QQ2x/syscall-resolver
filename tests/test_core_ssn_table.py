@@ -365,3 +365,19 @@ def test_no_ssn_table_is_bundled():
     first.add_table("custom-1", {1: "NtA"})
     assert "custom-1" not in T.load_default_database()
     assert not hasattr(T, "DEFAULT_DATABASE_PATH") and not hasattr(T, "_DEFAULT_CACHE")
+
+
+def test_without_returns_a_copy_without_one_build():
+    from syscall_resolver.core.ssn_table import SsnDatabase as Db
+
+    db = Db()
+    db.add_table("10.0.1.1-x64", {1: "NtA"}, source="ntdll.dll")
+    db.add_table("10.0.1.1-wow64", {2: "NtB"}, arch="wow64")
+    smaller = db.without("10.0.1.1-x64")
+    assert smaller.builds() == ["10.0.1.1-wow64"] and smaller.info("10.0.1.1-wow64").arch == "wow64"
+    assert db.builds() == ["10.0.1.1-wow64", "10.0.1.1-x64"]  # the original is unchanged
+    smaller.add_table("10.0.1.1-x64", {3: "NtC"})
+    assert dict(db["10.0.1.1-x64"]) == {1: "NtA"}
+    with pytest.raises(KeyError):
+        db.without("missing")
+    assert len(db.without("10.0.1.1-x64").without("10.0.1.1-wow64")) == 0

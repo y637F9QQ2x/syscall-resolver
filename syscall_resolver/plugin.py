@@ -16,8 +16,9 @@ from . import bn_adapter as adapter
 from .core.errors import ParseError
 from .core.pe_exports import MAX_VERSION_CANDIDATES
 from .core.report import database_markdown, results_markdown, results_plaintext
-from .core.scanner import ResolvedSyscall, scan_syscalls, select_builds
+from .core.scanner import TABLE_ARCH_FOR_KIND, UNRESOLVED_FACTOR, ResolvedSyscall, scan_syscalls, select_builds
 from .core.ssn_table import MAX_DB_BYTES, SsnDatabase
+from .core.stubs import find_transfer_sites
 from .core.syscall_dll import SyscallDllTable, analyze_syscall_dll
 
 __all__ = [
@@ -26,6 +27,8 @@ __all__ = [
     "BuildTableTask",
     "ExportDatabaseTask",
     "LoadTableTask",
+    "RemoveAnnotationsTask",
+    "RemoveTableTask",
     "ScanTask",
     "ShowDatabaseTask",
     "Options",
@@ -43,6 +46,10 @@ MAX_INPUT_FILE = 256 * 1024 * 1024
 MAX_FINDINGS = 250_000
 #: Problem ranges listed in a report's "Not fully scanned" line.
 _REPORTED_PROBLEMS = 5
+#: Raw syscall/sysenter/int 2Eh byte matches examined per scanned region (see find_transfer_sites).
+MAX_TRANSFER_SITES_PER_REGION = 10_000
+#: Addresses listed in a report's line about syscall instructions that no finding explains.
+_REPORTED_SITES = 10
 #: Report line of a scan that had no SSN table to name its findings with (none is bundled).
 NO_TABLES_NOTE = ("No SSN table is loaded, so no SSN is named: add the ntdll.dll / win32u.dll of the targeted "
                   "Windows version with 'Load SSN Table From File...' or 'Build SSN Table From This View', "
@@ -215,6 +222,13 @@ def _merge_session(db: SsnDatabase) -> None:
         _SESSION_DB = staged
 
 
+def _remove_session_table(build_id: str) -> None:
+    """Drop ``build_id`` from the session (:class:`KeyError` when it is not a session build)."""
+    global _SESSION_DB
+    with _SESSION_LOCK:
+        _SESSION_DB = _SESSION_DB.without(build_id)
+
+
 def _merge_into(db: SsnDatabase, other: SsnDatabase, origin: str) -> None:
     """Add every build of ``other`` to ``db`` (``other`` wins SSN conflicts).
 
@@ -280,10 +294,37 @@ def _describe_table(table: SyscallDllTable) -> str:
     return text
 
 
+def _analyze_dll(blob: bytes) -> SyscallDllTable:
+    """:func:`analyze_syscall_dll` on the file layout, and on the loaded-image (section-aligned) layout
+    when the file layout raises :class:`ParseError` or yields no SSN, as for a DLL dumped from memory.
+
+    The file layout's result (or error) stands unless the image layout yields SSNs; the log says which
+    layout was used.
+    """
+    try:
+        table: Optional[SyscallDllTable] = analyze_syscall_dll(blob)
+        error: Optional[ParseError] = None
+    except ParseError as exc:
+        table, error = None, exc
+    if table is not None and table.ssns:
+        return table
+    try:
+        mapped = analyze_syscall_dll(blob, mapped=True)
+    except ParseError:
+        mapped = None
+    if mapped is not None and mapped.ssns:
+        adapter.log("info", f"{mapped.dll_name or 'DLL'}: read as a loaded (memory-dumped) image; the file "
+                            "layout gave no SSNs")
+        return mapped
+    if error is not None:
+        raise error
+    return table
+
+
 def _parse_table_file(blob: bytes) -> Union[SyscallDllTable, SsnDatabase]:
     """A syscall DLL (``MZ``) is analysed, anything else is parsed as an SSN database."""
     if blob[:2] == b"MZ":
-        return analyze_syscall_dll(blob)
+        return _analyze_dll(blob)
     return SsnDatabase.from_bytes(blob)
 
 
@@ -318,6 +359,8 @@ class ScanTask(bn.BackgroundTaskThread):
         self.options = options or Options.from_settings(bv)
         self.results: List[ResolvedSyscall] = []
         self.summary: Optional[adapter.ApplySummary] = None
+        #: Addresses of syscall/sysenter/int 2Eh instructions (at instruction starts) that no finding explains.
+        self.unattributed_sites: List[int] = []
         self.completed = False
 
     def run(self) -> None:
@@ -368,6 +411,9 @@ class ScanTask(bn.BackgroundTaskThread):
         done = 0
         findings: List[ResolvedSyscall] = []
         incomplete: List[str] = []
+        raw_sites: List[int] = []
+        sites_capped = False
+        truncated = False
         for region in adapter.iter_regions(self.bv, self.ranges):
             if self._stop_if_cancelled():
                 return
@@ -378,6 +424,10 @@ class ScanTask(bn.BackgroundTaskThread):
                 incomplete.append(problem)
             # Each finding is kept from the region that owns its address, i.e. that saw it with full context.
             findings += [r for r in found if region.owns(r.address)]
+            sites, capped = find_transfer_sites(region.data, self.arch, stubs=found,
+                                                limit=MAX_TRANSFER_SITES_PER_REGION)
+            sites_capped = sites_capped or capped
+            raw_sites += [region.start + offset for offset in sites if region.owns(region.start + offset)]
             done += len(region.data)
             if self._stop_if_cancelled():  # before the next region is read
                 return
@@ -385,8 +435,12 @@ class ScanTask(bn.BackgroundTaskThread):
                 note = f"truncated: stopped after {len(findings)} findings at {region.start:#x}"
                 adapter.log("warn", note)
                 incomplete.append(note)
+                truncated = True
                 break
-        self.results = [r for r in adapter.dedupe_by_address(findings) if r.confidence >= options.min_confidence]
+        merged = adapter.dedupe_by_address(findings)
+        self.results = [r for r in merged if r.confidence >= options.min_confidence]
+        hidden = len(merged) - len(self.results)
+        self.unattributed_sites = adapter.code_instruction_starts(self.bv, raw_sites)
         self.progress = f"{MENU}: annotating {len(self.results)} findings"
         annotated = [0]
 
@@ -402,10 +456,24 @@ class ScanTask(bn.BackgroundTaskThread):
             adapter.log("warn", f"annotation cancelled after {annotated[0]} of {len(self.results)} findings; "
                                 "one undo step reverts them")
             return
-        adapter.log("info", f"{self.title}: {len(self.results)} findings; {s.comments} comments, {s.tags} tags, "
+        count = f"at least {len(self.results)}" if truncated else str(len(self.results))
+        adapter.log("info", f"{self.title}: {count} findings; {s.comments} comments, {s.tags} tags, "
                             f"{s.renamed} renamed, {s.typed} typed, {s.kept_user_names} existing names kept, "
                             f"{s.ambiguous} ambiguous, {s.errors} errors; "
                             f"{len(incomplete)} range(s) not fully scanned")
+        notes = []
+        if hidden:
+            notes.append(f"Hidden below the minimum confidence {options.min_confidence:.2f}: {hidden} finding(s)")
+        missing = _missing_numberings(merged, db, build)
+        notes += missing
+        sites_note = _sites_note(self.unattributed_sites, sites_capped, self.arch)
+        if sites_note:
+            notes.append(sites_note)
+        for note in notes:
+            adapter.log("info", note)
+        if sites_capped:
+            adapter.log("warn", f"the search for {_transfer_names(self.arch)} instructions stopped after "
+                                f"{MAX_TRANSFER_SITES_PER_REGION} byte matches in a region; the count is a lower bound")
         if not len(db):
             adapter.log("info", NO_TABLES_NOTE)
         if options.show_report:
@@ -421,10 +489,50 @@ class ScanTask(bn.BackgroundTaskThread):
                                + "; ".join(incomplete[:_REPORTED_PROBLEMS]) + more)
             if not len(db):
                 context.append(NO_TABLES_NOTE)
+            context += notes
             adapter.show_report(self.bv, self.title,
-                                results_markdown(self.results, title=self.title, context=context),
-                                results_plaintext(self.results, title=self.title, context=context))
+                                results_markdown(self.results, title=self.title, context=context, truncated=truncated),
+                                results_plaintext(self.results, title=self.title, context=context,
+                                                  truncated=truncated))
         self.completed = True
+
+
+def _transfer_names(arch: str) -> str:
+    return "syscall / int 2Eh" if arch == "x64" else "sysenter / int 2Eh"
+
+
+def _sites_note(sites: Sequence[int], capped: bool, arch: str) -> Optional[str]:
+    """Report line about instructions that enter the kernel but belong to no finding (``None`` when none)."""
+    if not sites and not capped:
+        return None
+    count = f"at least {len(sites)}" if capped else str(len(sites))
+    listed = ", ".join(f"{address:#x}" for address in sites[:_REPORTED_SITES])
+    more = f" (first {_REPORTED_SITES} listed)" if len(sites) > _REPORTED_SITES else ""
+    return (f"{_transfer_names(arch)} instructions that no finding explains (gadgets, helpers or unrecognised "
+            f"stub shapes): {count}" + (f" at {listed}{more}" if listed else ""))
+
+
+def _missing_numberings(results: Sequence[ResolvedSyscall], db: SsnDatabase, build: str) -> List[str]:
+    """Report lines for known-SSN findings whose numbering no selected table has.
+
+    Their names are empty and their confidence includes the no-name factor although the SSN was not
+    checked against any table.  Nothing is said for an empty database (``NO_TABLES_NOTE`` covers it).
+    """
+    if not len(db):
+        return []
+    try:
+        selected = select_builds(db, build)
+    except ValueError:
+        selected = None
+    arches = {db.info(b).arch for b in (db.builds() if selected is None else selected)}
+    counts: dict = {}
+    for result in results:
+        wanted = TABLE_ARCH_FOR_KIND.get(result.kind)
+        if result.ssn_known and wanted and not arches.intersection(wanted):
+            counts[wanted] = counts.get(wanted, 0) + 1
+    return [f"No selected SSN table has the {' or '.join(wanted)} numbering, so {count} finding(s) that need it "
+            f"have no name and carry the {UNRESOLVED_FACTOR} no-name factor in their confidence"
+            for wanted, count in sorted(counts.items())]
 
 
 class BuildTableTask(bn.BackgroundTaskThread):
@@ -447,7 +555,7 @@ class BuildTableTask(bn.BackgroundTaskThread):
             if self._stop_if_cancelled():
                 return
             self.progress = f"{MENU}: parsing exports"
-            table = analyze_syscall_dll(blob)
+            table = _analyze_dll(blob)
             if self._stop_if_cancelled():
                 return
             add_dll_table(table)
@@ -566,6 +674,52 @@ class ShowDatabaseTask(_CommandTask):
         adapter.show_report(self.bv, f"{MENU}: SSN database", text, text)
 
 
+class RemoveTableTask(_CommandTask):
+    """Drop one build that 'Build SSN Table From This View' or 'Load SSN Table From File...' added."""
+
+    def __init__(self, build_id: str) -> None:
+        super().__init__("removing an SSN table")
+        self.build_id = build_id
+        self.removed = False
+
+    def _action(self) -> str:
+        return f"remove build {self.build_id} from this session"
+
+    def _work(self) -> None:
+        try:
+            _remove_session_table(self.build_id)
+        except KeyError:
+            raise ValueError(f"build {self.build_id} is not a table of this session") from None
+        self.removed = True
+        adapter.log("info", f"removed build {self.build_id} from this session; "
+                            f"{len(session_database())} session build(s) remain")
+
+
+class RemoveAnnotationsTask(_CommandTask):
+    """Remove this plugin's comment lines and 'Syscall' tags from a view (one undo step)."""
+
+    def __init__(self, bv) -> None:
+        super().__init__("removing annotations")
+        self.bv = bv
+        self.summary: Optional[adapter.RemoveSummary] = None
+
+    def _action(self) -> str:
+        return "remove the Syscall Resolver annotations"
+
+    def _work(self) -> None:
+        def progress(done: int) -> None:
+            self.progress = f"{MENU}: removing annotations ({done} done)"
+
+        summary = adapter.remove_annotations(self.bv, should_cancel=lambda: self.cancelled, progress=progress)
+        self.summary = summary
+        done = f"{summary.comments} comment(s) and {summary.tags} tag(s)"
+        if summary.cancelled:
+            adapter.log("warn", f"removing annotations cancelled after {done}; one undo step restores them")
+            return
+        adapter.log("info", f"removed {done} of {MENU}; {summary.errors} errors; function names and "
+                            "prototypes were left unchanged")
+
+
 # --------------------------------------------------------------------------- commands
 
 
@@ -672,6 +826,29 @@ def show_database_command(bv) -> ShowDatabaseTask:
     return task
 
 
+def remove_table_command(bv) -> Optional[RemoveTableTask]:
+    """Command: drop one build added in this session (database files listed in the settings stay)."""
+    builds = session_database().builds()
+    if not builds:
+        adapter.log("info", "no SSN table was added in this session; nothing to remove")
+        if adapter.ui_enabled():
+            adapter.show_message(MENU, "No SSN table was added in this session.")
+        return None
+    choice = adapter.ask_choice("SSN table to remove from this session", MENU, builds)
+    if choice is None:
+        return None
+    task = RemoveTableTask(builds[choice])
+    task.start()
+    return task
+
+
+def remove_annotations_command(bv) -> RemoveAnnotationsTask:
+    """Command: remove this plugin's comment lines and 'Syscall' tags from the view."""
+    task = RemoveAnnotationsTask(bv)
+    task.start()
+    return task
+
+
 def _has_view(bv) -> bool:
     return bv is not None
 
@@ -703,6 +880,12 @@ COMMANDS = (
     ("register", "Show SSN Database",
      "Show the known builds and the SSNs whose names differ between builds",
      show_database_command, _has_view),
+    ("register", "Remove SSN Table From Session...",
+     "Drop one build that was added to this session",
+     remove_table_command, _has_view),
+    ("register", "Remove Syscall Resolver Annotations",
+     "Remove this plugin's comment lines and Syscall tags (names and prototypes are kept)",
+     remove_annotations_command, _has_view),
 )
 
 

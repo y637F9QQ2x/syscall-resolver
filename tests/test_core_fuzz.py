@@ -184,3 +184,52 @@ def test_fuzz_scan_and_resolve():
         for r in results:
             assert 0.0 <= r.confidence <= 1.0 and r.address == base + r.offset
             assert all(isinstance(name, str) for name in r.names)
+
+
+def new_shapes_corpus():
+    """Shapes recognised since 1.0.5: jumper, mov rax imm32, argument moves, jmp rel8/[reg], sorted-Zw resolvers."""
+    home = bytes.fromhex("48 8b 4c 24 08 48 8b 54 24 10 4c 8b 44 24 18 4c 8b 4c 24 20")
+    reads = bytes.fromhex("48 63 41 3c 8b 84 08 88 00 00 00")
+    return [
+        home + bytes.fromhex("4c 8b d1 41 ff e3") + home + bytes.fromhex("4c 8b d1 ff e0"),
+        bytes.fromhex("4c 8b d1 48 c7 c0 18 00 00 00 0f 05 c3 48 c7 c0 19 00 00 00 49 89 ca 0f 05 c3"),
+        bytes.fromhex("b8 18 00 00 00 4c 8b d1 48 89 54 24 10 4c 8b 44 24 28 48 89 d6 0f 05 c3"),
+        bytes.fromhex("4c 8b d1 b8 18 00 00 00 eb 02 cc cc 0f 05 c3 4c 8b d1 b8 19 00 00 00 41 ff 63 08"),
+        reads + bytes.fromhex("90 0f b7 02 66 81 3a 5a 77 75 10 3d 5a 77 00 00 66 3d 5a 77 c3"),
+        reads + b"\x90" * 40 + bytes.fromhex("66 41 81 7c 24 08 5a 77 0f 05 cd 2e"),
+    ]
+
+
+def test_fuzz_new_stub_shapes_x64():
+    rng = random.Random(0x5EED0007)
+    corpus = new_shapes_corpus()
+    for _ in range(ITERATIONS):
+        data = mutate(rng, rng.choice(corpus))
+        try:
+            stubs = S.detect_stubs(data, "x64", base=rng.choice((0, 0x140000000)))
+        except ParseError:
+            continue
+        check_stubs(stubs, data, "x64")
+        sites, capped = S.find_transfer_sites(data, "x64", stubs=stubs, limit=rng.choice((0, 1, 4, 100)))
+        assert sites == sorted(set(sites)) and all(data[p:p + 2] in (b"\x0f\x05", b"\xcd\x2e") for p in sites)
+        assert not any(s.offset <= p < s.offset + S.MAX_STUB_SPAN for s in stubs for p in sites)
+        assert isinstance(capped, bool)
+
+
+NEW_ALPHABET = bytes.fromhex(
+    "4c 8b d1 b8 00 0f 05 cd 2e 48 c7 c0 18 eb 02 c3 ff 23 63 41 3c 84 08 88 66 81 3a 5a 77 3d 89 54 24 10 f2 e0"
+    "e3 34 0c 04 4a 4d c2 90")
+
+
+def test_fuzz_random_soup_with_new_shapes():
+    rng = random.Random(0x5EED0008)
+    for _ in range(ITERATIONS):
+        n = rng.randrange(0, 300)
+        data = bytes(rng.choice(NEW_ALPHABET) if rng.random() < 0.9 else rng.randrange(256) for _ in range(n))
+        for arch in ("x64", "x86"):
+            stubs = S.detect_stubs(data, arch)
+            check_stubs(stubs, data, arch)
+            sites, _capped = S.find_transfer_sites(data, arch, stubs=stubs)
+            assert all(0 <= p < len(data) - 1 for p in sites)
+            stub = S.match_stub_at(data, rng.randrange(n + 1), arch)
+            assert stub is None or isinstance(stub, S.SyscallStub)

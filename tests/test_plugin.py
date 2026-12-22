@@ -10,7 +10,7 @@ from syscall_resolver import plugin
 from syscall_resolver.core.errors import ParseError
 from syscall_resolver.core.ssn_table import SsnDatabase
 from synth import (LAB_NEW, LAB_OLD, NEW_NAME, OLD_NAME, RENUMBERED_SSN, Export, build_pe, lab_database, ntdll_x64,
-                   x64_stub_win10)
+                   wow64_stub, x64_stub_win10, x86_native_stub)
 
 BASE = 0x140001000
 PROTOTYPE = bn.Type("NTSTATUS NtAllocateVirtualMemory(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG)")
@@ -740,3 +740,217 @@ def test_min_confidence_documentation_matches_the_computation():
     assert "selected builds that define this SSN" in description
     readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
     assert "the share of the selected builds that define this SSN and agree on the first name" in readme
+
+
+# --------------------------------------------------------------------------- additions after 1.0.5
+
+
+def report_lines():
+    return bn.REPORTS[-1][2].splitlines()
+
+
+def test_report_counts_findings_hidden_by_min_confidence(lab_tables):
+    setting("minConfidence", 0.5)
+    task = plugin.scan_view(sample_view())
+    assert len(task.results) == 4
+    assert "- Hidden below the minimum confidence 0.50: 2 finding(s)" in report_lines()
+    assert "Hidden below the minimum confidence 0.50: 2 finding(s)" in logs("info")
+    setting("minConfidence", 0.0)
+    plugin.scan_view(sample_view())
+    assert not any("Hidden below" in line for line in report_lines())
+
+
+def test_report_names_a_numbering_that_no_selected_table_has():
+    plugin._add_session_table("10.0.2600.1-x86", {0x18: "NtX86Only"}, arch="x86", source="ntdll.dll")
+    plugin.scan_view(sample_view())
+    note = ("No selected SSN table has the x64 numbering, so 4 finding(s) that need it have no name and carry "
+            "the 0.5 no-name factor in their confidence")
+    assert f"- {note}" in report_lines() and note in logs("info")
+    assert plugin.NO_TABLES_NOTE not in bn.REPORTS[-1][2]
+    wow = bn.BinaryView(wow64_stub(0x18), start=0x1000, arch="x86")
+    plugin.scan_view(wow)
+    assert any(line.startswith("- No selected SSN table has the wow64 or x64 numbering, so 1 finding(s)")
+               for line in report_lines())
+    native = bn.BinaryView(x86_native_stub(0x18), start=0x1000, arch="x86")
+    [result] = plugin.scan_view(native).results
+    assert result.names == ["NtX86Only"] and not any("No selected SSN table" in line for line in report_lines())
+
+
+def test_numbering_note_respects_the_build_filter(lab_tables):
+    plugin._add_session_table("10.0.2600.1-x86", {0x18: "NtX86Only"}, arch="x86", source="ntdll.dll")
+    setting("build", "2600")
+    plugin.scan_view(sample_view())
+    assert any(line.startswith("- No selected SSN table has the x64 numbering") for line in report_lines())
+    setting("build", "")
+    plugin.scan_view(sample_view())
+    assert not any("No selected SSN table" in line for line in report_lines())
+    setting("build", "7601")  # unknown filter: all builds are used, as for the scan itself
+    plugin.scan_view(sample_view())
+    assert not any("No selected SSN table" in line for line in report_lines())
+
+
+def test_truncated_scan_reports_at_least(monkeypatch):
+    monkeypatch.setattr(plugin, "MAX_FINDINGS", 2)
+    monkeypatch.setattr(plugin.adapter, "iter_regions",
+                        functools.partial(plugin.adapter.iter_regions, chunk_size=0x40, overlap=0x20))
+    bv = bn.BinaryView(b"".join(x64_stub_win10(0x18 + i) for i in range(12)), start=BASE)
+    task = plugin.scan_view(bv)
+    assert any(line.startswith(f"- at least {len(task.results)} findings (direct") for line in report_lines())
+    assert f"at least {len(task.results)} findings (direct" in bn.REPORTS[-1][3]
+    assert any(text.startswith(f"Syscall Resolver: sample.exe: at least {len(task.results)} findings")
+               for text in logs("info"))
+
+
+def gadget_view(**kwargs):
+    code = bytearray(b"\xcc" * 0x200)
+    code[0x000:0x020] = x64_stub_win10(0x18)
+    code[0x100:0x103] = b"\x0f\x05\xc3"  # a shared gadget that no stub in the view jumps to
+    code[0x180:0x182] = b"\xcd\x2e"
+    bv = bn.BinaryView(bytes(code), start=BASE, **kwargs)
+    bv.add_fake_function(BASE, BASE + 0x20)
+    bv.add_fake_function(BASE + 0x100, BASE + 0x110, instruction_starts=[BASE + 0x100, BASE + 0x102])
+    bv.add_fake_function(BASE + 0x17F, BASE + 0x190, instruction_starts=[BASE + 0x17F])  # CD 2E inside an instruction
+    return bv
+
+
+def test_report_lists_syscall_instructions_that_no_finding_explains():
+    task = plugin.scan_view(gadget_view())
+    assert [r.address for r in task.results] == [BASE] and task.unattributed_sites == [BASE + 0x100]
+    line = ("syscall / int 2Eh instructions that no finding explains (gadgets, helpers or unrecognised stub "
+            f"shapes): 1 at {BASE + 0x100:#x}")
+    assert f"- {line}" in report_lines() and line in logs("info")
+    plain = sample_view()
+    assert plugin.scan_view(plain).unattributed_sites == []
+    assert not any("no finding explains" in line for line in report_lines())
+
+
+def test_unexplained_site_list_is_capped(monkeypatch):
+    monkeypatch.setattr(plugin, "_REPORTED_SITES", 2)
+    code = bytearray(b"\xcc" * 0x400)
+    for k in range(4):
+        code[0x100 * k:0x100 * k + 3] = b"\x0f\x05\xc3"
+    bv = bn.BinaryView(bytes(code), start=BASE)
+    bv.add_fake_function(BASE, BASE + 0x400)
+    task = plugin.scan_view(bv)
+    assert task.unattributed_sites == [BASE + 0x100 * k for k in range(4)]
+    assert any(line.endswith(f"4 at {BASE:#x}, {BASE + 0x100:#x} (first 2 listed)") for line in report_lines())
+    monkeypatch.setattr(plugin, "MAX_TRANSFER_SITES_PER_REGION", 3)
+    task = plugin.scan_view(bv)
+    assert len(task.unattributed_sites) == 3
+    assert any("no finding explains" in line and ": at least 3 at " in line for line in report_lines())
+    assert any(text.startswith("the search for syscall / int 2Eh instructions stopped after 3 byte matches")
+               for text in logs("warn"))
+    monkeypatch.setattr(plugin, "MAX_TRANSFER_SITES_PER_REGION", 0)
+    plugin.scan_view(bv)
+    assert any(line.endswith("(gadgets, helpers or unrecognised stub shapes): at least 0") for line in report_lines())
+
+
+def test_unexplained_sites_on_x86_and_across_chunks(monkeypatch):
+    code = bytearray(b"\xcc" * 0x200)
+    code[0x10:0x12] = b"\x0f\x34"
+    bv = bn.BinaryView(bytes(code), start=BASE, arch="x86")
+    bv.add_fake_function(BASE, BASE + 0x200)
+    plugin.scan_view(bv)
+    assert any(line.startswith("- sysenter / int 2Eh instructions that no finding explains") and
+               line.endswith(f": 1 at {BASE + 0x10:#x}") for line in report_lines())
+    monkeypatch.setattr(plugin.adapter, "iter_regions",
+                        functools.partial(plugin.adapter.iter_regions, chunk_size=0x80, overlap=0x40))
+    assert plugin.scan_view(bv).unattributed_sites == [BASE + 0x10]  # owned once although read twice
+
+
+def test_remove_table_from_session():
+    assert plugin.remove_table_command(None) is None
+    assert "no SSN table was added in this session; nothing to remove" in logs("info") and bn.MESSAGES == []
+    bn.STATE["ui"] = True
+    assert plugin.remove_table_command(None) is None
+    assert bn.MESSAGES[-1][1] == "No SSN table was added in this session."
+    plugin._add_session_table("10.0.1.1-x64", {1: "NtA"}, arch="x64", source="ntdll.dll")
+    plugin._add_session_table("10.0.1.2-x64", {1: "NtB"}, arch="x64", source="ntdll.dll")
+    bn.queue_response("get_choice_input", None)
+    assert plugin.remove_table_command(None) is None  # dialog cancelled
+    assert bn.PROMPTS[-1] == ("get_choice_input", ("SSN table to remove from this session", "Syscall Resolver",
+                                                   ["10.0.1.1-x64", "10.0.1.2-x64"]))
+    bn.queue_response("get_choice_input", 1)
+    task = plugin.remove_table_command(None)
+    assert task.removed and task.can_cancel and plugin.session_database().builds() == ["10.0.1.1-x64"]
+    assert "removed build 10.0.1.2-x64 from this session; 1 session build(s) remain" in logs("info")
+    gone = plugin.RemoveTableTask("10.0.1.2-x64")
+    gone.start()
+    assert not gone.removed and any("is not a table of this session" in text for text in logs("error"))
+    assert plugin.session_database().builds() == ["10.0.1.1-x64"]
+
+
+def test_remove_annotations_command(lab_tables):
+    bv = sample_view()
+    plugin.scan_view(bv)
+    func = bv.get_function_at(BASE)
+    func.set_comment_at(BASE, "keep me\n" + func.get_comment_at(BASE))
+    undo_before = bv.undo_groups
+    task = plugin.remove_annotations_command(bv)
+    assert task.can_cancel and task.finished
+    assert (task.summary.comments, task.summary.tags, task.summary.errors) == (6, 6, 0)
+    assert func.comments[BASE] == "keep me" and not bv.all_tags()
+    assert all(not text for text in bv.comments.values())
+    assert func.name == "NtAllocateVirtualMemory" and func.user_type is PROTOTYPE  # left alone
+    assert bv.undo_groups == undo_before + 1
+    assert any(text.startswith("removed 6 comment(s) and 6 tag(s) of Syscall Resolver; 0 errors")
+               for text in logs("info"))
+
+
+def test_remove_annotations_can_be_cancelled(lab_tables, monkeypatch):
+    class CancelAfterFirstBatch(plugin.RemoveAnnotationsTask):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "progress" and "removing annotations (" in str(value):
+                self.cancelled = True
+
+    monkeypatch.setattr(plugin.adapter, "APPLY_BATCH", 2)
+    bv = sample_view()
+    plugin.scan_view(bv)
+    task = CancelAfterFirstBatch(bv)
+    task.start()
+    assert task.summary.cancelled and task.summary.comments + task.summary.tags == 2
+    assert any(text.startswith("removing annotations cancelled after") for text in logs("warn"))
+
+
+def test_build_table_from_a_memory_dumped_dll():
+    exports = [Export("NtA", code=x64_stub_win10(5)), Export("ZwA", alias_of="NtA"),
+               Export("NtB", code=x64_stub_win10(6)), Export("ZwB", alias_of="NtB")]
+    dumped = build_pe(exports, mapped=True, file_version=(10, 0, 65001, 3))
+    task = plugin.build_table_from_view(bn.BinaryView(dumped.data, start=0, view_type="Raw"))
+    assert task.table is not None and dict(task.table.ssns) == {5: "NtA", 6: "NtB"}
+    assert task.table.build_id == "10.0.65001.3-x64"
+    assert "ntdll.dll: read as a loaded (memory-dumped) image; the file layout gave no SSNs" in logs("info")
+    plain = build_pe(exports, file_version=(10, 0, 65001, 4))
+    assert plugin._analyze_dll(plain.data).build_id == "10.0.65001.4-x64"
+    assert logs("info").count("ntdll.dll: read as a loaded (memory-dumped) image; the file layout gave no SSNs") == 1
+
+
+def test_load_a_memory_dumped_dll_file(tmp_path):
+    dumped = build_pe([Export("NtA", code=x64_stub_win10(5)), Export("ZwA", alias_of="NtA")], mapped=True,
+                      file_version=(10, 0, 65001, 5))
+    path = tmp_path / "ntdll_dump.dll"
+    path.write_bytes(dumped.data)
+    assert plugin.load_table_file(str(path)).startswith("ntdll.dll 10.0.65001.5: 1 SSNs as build 10.0.65001.5-x64")
+
+
+def test_mapped_fallback_keeps_the_file_layout_error_or_result(monkeypatch):
+    with pytest.raises(ParseError, match="not a PE file"):
+        plugin._analyze_dll(b"not a pe file" * 10)
+    no_syscalls = build_pe([Export("DllMain", code=b"\xc3")], dll_name="user32.dll")
+    table = plugin._analyze_dll(no_syscalls.data)
+    assert table.ssns == {} and table.dll_name == "user32.dll"
+
+    calls = []
+    original = plugin.analyze_syscall_dll
+
+    def file_fails_mapped_empty(blob, mapped=False):
+        calls.append(mapped)
+        if not mapped:
+            raise ParseError("file layout broken")
+        return original(no_syscalls.data)
+
+    monkeypatch.setattr(plugin, "analyze_syscall_dll", file_fails_mapped_empty)
+    with pytest.raises(ParseError, match="file layout broken"):
+        plugin._analyze_dll(b"MZ")
+    assert calls == [False, True]

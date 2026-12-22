@@ -151,6 +151,7 @@ def test_pyproject_enforces_core_coverage():
 def test_ci_runs_the_full_matrix_with_coverage():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # macOS runners are scarce under release waves (suite rule)
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci and "fail-fast: false" in ci
     assert 'python -m pip install pytest "coverage[toml]"' in ci
     assert "python -m coverage run -m pytest tests/ -v" in ci and "python -m coverage report" in ci

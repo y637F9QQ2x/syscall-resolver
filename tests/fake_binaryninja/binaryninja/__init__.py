@@ -537,6 +537,19 @@ class Function:
     def get_tags_at(self, addr: int, arch: Optional[Architecture] = None, auto: Optional[bool] = None) -> List[Tag]:
         return list(self.address_tags.get(addr, []))
 
+    @property
+    def tags(self) -> List[tuple]:
+        """``(arch, address, Tag)`` for every address tag (the real API returns an iterable TagList)."""
+        return [(self.arch, addr, tag) for addr, tags in sorted(self.address_tags.items()) for tag in tags]
+
+    def remove_user_address_tag(self, addr: int, tag: Tag, arch: Optional[Architecture] = None) -> None:
+        tags = self.address_tags.get(addr, [])
+        if tag in tags:
+            tags.remove(tag)
+            if not tags:
+                del self.address_tags[addr]
+            self._view.mutations.append(("remove_function_tag", addr))
+
     def add_tag(self, tag_type: str, data: str, addr: Optional[int] = None, auto: bool = False,
                 arch: Optional[Architecture] = None) -> None:
         resolved = self._view.get_tag_type(tag_type)
@@ -612,6 +625,11 @@ class BinaryView:
         return bytes(self._data[lo:hi]) if hi > lo else b""
 
     # -- comments
+    @property
+    def address_comments(self) -> Dict[int, str]:
+        """Read-only copy of the non-empty view (data) comments, as the real property returns."""
+        return {addr: text for addr, text in self.comments.items() if text}
+
     def get_comment_at(self, addr: int) -> str:
         return self.comments.get(addr, "")
 
@@ -638,6 +656,18 @@ class BinaryView:
 
     def get_tags_at(self, addr: int, auto: Optional[bool] = None) -> List[Tag]:
         return list(self.tags.get(addr, []))
+
+    def get_tags(self, auto: Optional[bool] = None) -> List[tuple]:
+        """``(address, Tag)`` for every data tag (not the function address tags), as in the real API."""
+        return [(addr, tag) for addr, tags in sorted(self.tags.items()) for tag in tags]
+
+    def remove_user_data_tag(self, addr: int, tag: Tag) -> None:
+        tags = self.tags.get(addr, [])
+        if tag in tags:
+            tags.remove(tag)
+            if not tags:
+                del self.tags[addr]
+            self.mutations.append(("remove_tag", addr))
 
     def all_tags(self) -> Dict[int, List[Tag]]:
         """Test helper (not part of the real API): data tags plus every function's address tags."""

@@ -16,6 +16,7 @@ __all__ = [
     "database_markdown",
     "format_comment",
     "merge_comment",
+    "remove_resolver_lines",
     "results_markdown",
     "results_plaintext",
 ]
@@ -26,6 +27,8 @@ MAX_REPORT_ROWS = 5000
 
 def _describe(result: ResolvedSyscall) -> str:
     if result.kind == KIND_HELLS_GATE:
+        if result.detail.startswith("sorted-Zw"):
+            return "sorted-Zw SSN resolver"
         return "Hell's Gate-style SSN resolver"
     if not result.ssn_known:
         return "syscall with a run-time SSN"
@@ -43,12 +46,22 @@ def format_comment(result: ResolvedSyscall) -> str:
     return f"{COMMENT_PREFIX} {_describe(result)} ({ssn}{result.kind}, confidence {result.confidence:.2f})"
 
 
-def merge_comment(existing: Optional[str], line: str) -> str:
-    """Replace earlier resolver lines in ``existing`` with ``line``; other text is kept verbatim."""
+def _without_resolver_lines(existing: Optional[str]) -> List[str]:
     kept = [text for text in (existing or "").split("\n") if not text.startswith(COMMENT_PREFIX)]
     while kept and not kept[-1].strip():
         kept.pop()
-    return "\n".join(kept + [line])
+    return kept
+
+
+def merge_comment(existing: Optional[str], line: str) -> str:
+    """Replace earlier resolver lines in ``existing`` with ``line``; other text is kept verbatim."""
+    return "\n".join(_without_resolver_lines(existing) + [line])
+
+
+def remove_resolver_lines(existing: Optional[str]) -> str:
+    """``existing`` without its resolver lines (and the blank lines they leave at the end); other text is
+    kept verbatim.  ``""`` when nothing else remains."""
+    return "\n".join(_without_resolver_lines(existing))
 
 
 def _cell(text: str) -> str:
@@ -121,18 +134,20 @@ def _rows(results: Sequence[ResolvedSyscall]) -> List[List[str]]:
     return rows
 
 
-def _summary(results: Sequence[ResolvedSyscall]) -> str:
+def _summary(results: Sequence[ResolvedSyscall], truncated: bool = False) -> str:
     kinds = Counter(r.kind for r in results)
     resolved = sum(1 for r in results if r.names)
     parts = ", ".join(f"{kind} {count}" for kind, count in sorted(kinds.items()))
-    return f"{len(results)} findings ({parts or 'none'}); {resolved} with a resolved name"
+    count = f"at least {len(results)}" if truncated else str(len(results))
+    return f"{count} findings ({parts or 'none'}); {resolved} with a resolved name"
 
 
 def results_markdown(results: Sequence[ResolvedSyscall], *, title: str = "Syscall Resolver",
-                     context: Iterable[str] = ()) -> str:
+                     context: Iterable[str] = (), truncated: bool = False) -> str:
+    """Markdown report; ``truncated`` (the scan stopped at a findings cap) prints the count as "at least N"."""
     lines = [f"# {_untrusted(title)}", ""]
     lines += [f"- {_untrusted(item)}" for item in context]
-    lines += [f"- {_summary(results)}", ""]
+    lines += [f"- {_summary(results, truncated)}", ""]
     if results:
         lines.append("| Address | Kind | SSN | Name | Confidence | Detail |")
         lines.append("|---|---|---|---|---|---|")
@@ -143,10 +158,11 @@ def results_markdown(results: Sequence[ResolvedSyscall], *, title: str = "Syscal
 
 
 def results_plaintext(results: Sequence[ResolvedSyscall], *, title: str = "Syscall Resolver",
-                      context: Iterable[str] = ()) -> str:
+                      context: Iterable[str] = (), truncated: bool = False) -> str:
+    """Plain-text report; ``truncated`` as in :func:`results_markdown`."""
     lines = [title, "=" * len(title)]
     lines += list(context)
-    lines.append(_summary(results))
+    lines.append(_summary(results, truncated))
     for row in _rows(results):
         lines.append("  ".join(row[:5]) + (f"  ({row[5]})" if row[5] else ""))
     if len(results) > MAX_REPORT_ROWS:

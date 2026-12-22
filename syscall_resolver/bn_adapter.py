@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import stat
 import tempfile
@@ -12,7 +13,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence,
 import binaryninja as bn
 
 from .core.errors import ParseError
-from .core.report import COMMENT_PREFIX, format_comment, merge_comment
+from .core.report import COMMENT_PREFIX, format_comment, merge_comment, remove_resolver_lines
 from .core.scanner import ResolvedSyscall
 from .core.stubs import CONTEXT_SPAN, KIND_DYNAMIC, KIND_HELLS_GATE
 
@@ -20,6 +21,7 @@ __all__ = [
     "LOGGER_NAME",
     "TAG_TYPE_NAME",
     "ApplySummary",
+    "RemoveSummary",
     "ScanRegion",
     "annotation_address",
     "apply_results",
@@ -27,6 +29,7 @@ __all__ = [
     "ask_open_path",
     "ask_save_path",
     "ask_yes_no",
+    "code_instruction_starts",
     "dedupe_by_address",
     "function_arch",
     "function_ranges",
@@ -36,6 +39,7 @@ __all__ = [
     "path_exists",
     "raw_file_bytes",
     "read_regular_file",
+    "remove_annotations",
     "show_message",
     "show_report",
     "ui_enabled",
@@ -92,6 +96,14 @@ class ApplySummary:
     typed: int = 0
     kept_user_names: int = 0
     ambiguous: int = 0
+    errors: int = 0
+    cancelled: bool = False
+
+
+@dataclass
+class RemoveSummary:
+    comments: int = 0
+    tags: int = 0
     errors: int = 0
     cancelled: bool = False
 
@@ -478,6 +490,79 @@ def apply_results(bv, results: Sequence[ResolvedSyscall], *, comments: bool = Tr
             except Exception as exc:  # one bad address must not abort the batch
                 summary.errors += 1
                 log("warn", f"could not annotate {result.address:#x}: {exc}")
+    return summary
+
+
+def code_instruction_starts(bv, addresses: Iterable[int]) -> List[int]:
+    """The ``addresses`` at which a function of ``bv`` has an instruction start (in the given order).
+
+    Raw byte matches inside other instructions, in data or outside any function are dropped.
+    """
+    kept = []
+    for address in addresses:
+        for func in bv.get_functions_containing(address) or []:
+            getter = getattr(func, "get_instruction_containing_address", None)
+            if callable(getter) and getter(address) == address:
+                kept.append(address)
+                break
+    return kept
+
+
+def _is_resolver_tag(tag) -> bool:
+    return (getattr(getattr(tag, "type", None), "name", None) == TAG_TYPE_NAME
+            and str(getattr(tag, "data", "")).startswith(COMMENT_PREFIX))
+
+
+def _has_resolver_line(text: Optional[str]) -> bool:
+    return any(line.startswith(COMMENT_PREFIX) for line in str(text or "").split("\n"))
+
+
+def _removal_work(bv) -> Iterator[Tuple[str, Callable[[], None]]]:
+    """``(kind, action)`` for every resolver comment and tag of ``bv``; ``kind`` is "comment" or "tag"."""
+    for func in list(getattr(bv, "functions", None) or []):
+        for address, text in dict(getattr(func, "comments", None) or {}).items():
+            if _has_resolver_line(text):
+                yield "comment", functools.partial(func.set_comment_at, address, remove_resolver_lines(text))
+        for arch, address, tag in list(getattr(func, "tags", None) or []):
+            if _is_resolver_tag(tag):
+                yield "tag", functools.partial(func.remove_user_address_tag, address, tag, arch)
+    for address, text in dict(getattr(bv, "address_comments", None) or {}).items():
+        if _has_resolver_line(text):
+            yield "comment", functools.partial(bv.set_comment_at, address, remove_resolver_lines(text))
+    for address, tag in list(bv.get_tags() or []):
+        if _is_resolver_tag(tag):
+            yield "tag", functools.partial(bv.remove_user_data_tag, address, tag)
+
+
+def remove_annotations(bv, *, should_cancel: Optional[Callable[[], bool]] = None,
+                       progress: Optional[Callable[[int], None]] = None) -> RemoveSummary:
+    """Remove this plugin's comment lines and ``Syscall`` tags from ``bv`` in one undo group.
+
+    Comment lines that start with :data:`~.core.report.COMMENT_PREFIX` are dropped and other comment
+    text is kept; ``Syscall`` tags whose data starts with the prefix are removed.  Function names and
+    prototypes are left alone: they cannot be told apart from the user's own.  Every
+    :data:`APPLY_BATCH` edits ``progress(done)`` is called and ``should_cancel()`` is polled; when it
+    returns true the removal stops with ``cancelled`` set (the edits made so far stay in the one undo group).
+    """
+    summary = RemoveSummary()
+    with _undo_group(bv):
+        for index, (kind, action) in enumerate(_removal_work(bv)):
+            if index and index % APPLY_BATCH == 0:
+                if progress is not None:
+                    progress(index)
+                if should_cancel is not None and should_cancel():
+                    summary.cancelled = True
+                    break
+            try:
+                action()
+            except Exception as exc:  # one bad address must not abort the batch
+                summary.errors += 1
+                log("warn", f"could not remove a {kind}: {exc}")
+                continue
+            if kind == "comment":
+                summary.comments += 1
+            else:
+                summary.tags += 1
     return summary
 
 

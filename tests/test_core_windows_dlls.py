@@ -114,3 +114,24 @@ def test_system32_survey_has_no_heuristic_findings():
         if kinds:
             flagged[path.name] = sorted(kinds)
     assert scanned > 100 and flagged == {}
+
+
+def loaded_image(data):
+    """The section-aligned layout a loader (or a memory dump of the process) gives ``data``."""
+    image = parse_pe_image(data)
+    out = bytearray(image.size_of_image)
+    out[:image.size_of_headers] = data[:image.size_of_headers]
+    for section in image.sections:
+        raw = data[section.raw_offset:section.raw_offset + section.raw_size]
+        out[section.virtual_address:section.virtual_address + len(raw)] = raw
+    return bytes(out)
+
+
+@need(SYSTEM32 / "ntdll.dll")
+def test_real_x64_ntdll_as_a_memory_dump():
+    """The loaded-image layout that 'Build SSN Table From This View' falls back to gives the same table."""
+    data = (SYSTEM32 / "ntdll.dll").read_bytes()
+    dumped = loaded_image(data)
+    from_file = analyze_syscall_dll(data)
+    from_dump = analyze_syscall_dll(dumped, mapped=True)
+    assert from_dump.ssns == from_file.ssns and from_dump.build_id == from_file.build_id

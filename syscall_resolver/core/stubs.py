@@ -17,10 +17,15 @@ x64
       ``test byte ptr [7FFE0308h], 1; jne $+5`` check used by current ntdll,
       ``int 2Eh`` as the transfer, ``mov eax, SSN`` placed before
       ``mov r10, rcx``, the alternative ``49 89 CA`` encoding of
-      ``mov r10, rcx`` and up to four NOP-style padding instructions.
+      ``mov r10, rcx``, ``mov rax, SSN`` (``48 C7 C0``) as the SSN load and
+      up to four NOP-style padding instructions.  Before ``syscall`` /
+      ``int 2Eh`` (never before a jump) up to three argument moves between
+      registers or ``[rsp+disp]`` that write neither EAX/RAX, RSP nor R10 are
+      accepted (score at most 0.85).
   ``indirect``
       the same SSN load followed by a jump instead of ``syscall``:
-      ``jmp rel32``, ``jmp qword ptr [rip+disp32]``, ``jmp reg`` or
+      ``jmp rel32``, ``jmp rel8``, ``jmp qword ptr [rip+disp32]``,
+      ``jmp qword ptr [reg(+disp)]``, ``jmp reg`` or
       ``mov reg, imm64; jmp reg``.  When the jump target can be computed from
       the scanned bytes it is checked for a ``syscall; ret`` gadget.
   ``hooked``
@@ -31,15 +36,21 @@ x64
   ``dynamic``
       ``mov r10, rcx`` followed by ``syscall`` (or by a jump after a
       non-immediate ``mov eax, ...``) where the SSN is produced at run time,
-      as in Hell's Gate's ``HellDescent`` or SysWhispers2.  ``ssn`` is
-      :data:`SSN_UNKNOWN`.
+      as in Hell's Gate's ``HellDescent`` or SysWhispers2.  A bare
+      ``mov r10, rcx; jmp reg`` counts only right after the four argument
+      registers are restored from the home space (``mov rcx, [rsp+8]`` ...
+      ``mov r9, [rsp+20h]``, the SysWhispers3 "jumper" shape); the stub then
+      starts at that restore.  ``ssn`` is :data:`SSN_UNKNOWN`.
   ``hells_gate``
       code that looks for the ``4C 8B D1 B8`` stub signature (as the imm32 of
       a ``cmp``/``mov``/``push``, or as four byte compares within 64 bytes)
       and, nearby, reads a stub's SSN bytes (``[reg+4]``/``[reg+5]`` loads or
       ``cmp byte [reg+6/7], 0``).  Hook checks (``cmp byte [..], 0E9h``) or
       0x20-stride arithmetic raise the score (neighbour walking as in Halo's
-      Gate).  ``ssn`` is :data:`SSN_UNKNOWN`.
+      Gate).  Also sorted-Zw resolvers (SysWhispers2/3, FreshyCalls): a
+      compare of an export name with the word ``'Zw'`` with an export-directory
+      read (``[reg+3Ch]`` or ``[reg+88h]``) in the same window.  ``ssn`` is
+      :data:`SSN_UNKNOWN`.
 
 x86
   ``sysenter``
@@ -86,12 +97,15 @@ __all__ = [
     "MAX_SCAN_BYTES",
     "MAX_STUBS",
     "MAX_STUB_SPAN",
+    "MAX_TRANSFER_SITES",
     "SEARCH_WINDOW",
     "SSN_UNKNOWN",
     "STUB_KINDS",
     "SyscallStub",
     "detect_stubs",
+    "find_transfer_sites",
     "match_stub_at",
+    "merge_windows",
     "normalize_arch",
 ]
 
@@ -105,6 +119,8 @@ MAX_CANDIDATES = 4_000_000
 MAX_RESOLVER_CANDIDATES = 100_000
 #: Upper bound on ``len(instruction_bytes)`` of any reported stub.
 MAX_STUB_SPAN = 64
+#: Default cap of :func:`find_transfer_sites` per call.
+MAX_TRANSFER_SITES = 10_000
 #: Upper bound on how far (in bytes) any heuristic looks away from a match:
 #: the neighbour walk covers at most 512 slots of at most 64 bytes.
 CONTEXT_SPAN = 64 * 1024
@@ -320,6 +336,31 @@ def _skip_x64_fillers(data: bytes, i: int) -> Tuple[int, bool]:
     return i, canonical
 
 
+def _jmp_memory(data: bytes, i: int) -> Optional[Tuple[int, str]]:
+    """``jmp qword ptr [reg(+disp)]`` (``FF /4`` with a memory operand, optionally ``41`` REX.B) at ``data[i]``.
+
+    Returns ``(length, description)``.  ``jmp qword ptr [rip+disp32]`` is decoded by the caller.
+    """
+    n = len(data)
+    rex_b = i < n and data[i] == 0x41
+    j = i + 1 if rex_b else i
+    if j >= n or data[j] != 0xFF:
+        return None
+    decoded = _modrm(data, j + 1)
+    if decoded is None:
+        return None
+    length, mod, reg, rm, disp = decoded
+    if reg != 4 or mod == 3 or (mod == 0 and rm == 5):
+        return None
+    if rm == 4:
+        operand = "memory operand"
+    else:
+        operand = _REG64[rm + (8 if rex_b else 0)]
+        if disp:
+            operand += f"{disp:+#x}"
+    return j + 1 + length - i, f"jmp qword ptr [{operand}]"
+
+
 def _x64_transfer(data: bytes, i: int, base: int) -> Optional[Tuple[str, int, float, str]]:
     """Decode the control transfer at ``data[i]`` -> ``(kind, length, score, detail)``."""
     n = len(data)
@@ -334,6 +375,14 @@ def _x64_transfer(data: bytes, i: int, base: int) -> Optional[Tuple[str, int, fl
         target = i + 5 + _s32(data, i + 1)
         score, detail = _classify_target(data, target, "jmp rel32")
         return KIND_INDIRECT, 5, score, detail
+    if b0 == 0xEB and i + 2 <= n:
+        # A short jump is ordinary branch code (e.g. to a function epilogue) unless it lands on a
+        # "syscall; ret" gadget, so only that case counts (the System32 survey found the others).
+        target = i + 2 + int.from_bytes(data[i + 1:i + 2], "little", signed=True)
+        if 0 <= target and data.startswith(_GADGET, target):
+            score, detail = _classify_target(data, target, "jmp rel8")
+            return KIND_INDIRECT, 2, score, detail
+        return None
     if b0 == 0xFF and i + 2 <= n:
         b1 = data[i + 1]
         if b1 == 0x25 and i + 6 <= n:
@@ -358,6 +407,9 @@ def _x64_transfer(data: bytes, i: int, base: int) -> Optional[Tuple[str, int, fl
             name = _REG64[reg]
             score, detail = _classify_target(data, _u64(data, i + 2) - base, f"mov {name}, imm64; jmp {name}")
             return KIND_INDIRECT, 10 + len(jump), score, detail
+    memory = _jmp_memory(data, i)
+    if memory is not None:
+        return KIND_INDIRECT, memory[0], 0.8, memory[1]
     return None
 
 
@@ -370,21 +422,90 @@ def _is_mov_eax_imm16(data: bytes, i: int) -> bool:
     return 0 <= i and i + 5 <= len(data) and data[i] == 0xB8 and data[i + 3] == 0 and data[i + 4] == 0
 
 
+_MOV_RAX_IMM32 = b"\x48\xc7\xc0"  # mov rax, imm32 (sign-extended), as MASM encodes "mov rax, 18h"
+
+
+def _ssn_load(data: bytes, i: int) -> Tuple[int, int]:
+    """``(length, SSN)`` of ``mov eax, imm32`` (``B8``) or ``mov rax, imm32`` (``48 C7 C0``) at ``data[i]``
+    whose immediate has its upper 16 bits clear; ``(0, SSN_UNKNOWN)`` otherwise."""
+    if _is_mov_eax_imm16(data, i):
+        return 5, data[i + 1] | (data[i + 2] << 8)
+    if 0 <= i and i + 7 <= len(data) and data.startswith(_MOV_RAX_IMM32, i) and data[i + 5] == 0 and data[i + 6] == 0:
+        return 7, data[i + 3] | (data[i + 4] << 8)
+    return 0, SSN_UNKNOWN
+
+
+#: Argument moves accepted between the SSN load and ``syscall`` / ``int 2Eh`` (inline-assembly stubs).
+_MAX_ARGUMENT_MOVES = 3
+#: Registers an argument move must not write: RAX/EAX (the SSN), RSP and R10 (the first argument).
+_PROTECTED_REGISTERS = frozenset((0, 4, 10))
+
+
+def _argument_move(data: bytes, i: int) -> int:
+    """Length of a ``mov`` at ``data[i]`` between registers or between a register and ``[rsp(+disp)]`` that
+    writes neither EAX/RAX, RSP nor R10; 0 if there is none."""
+    n = len(data)
+    if i < 0 or i >= n:
+        return 0
+    j = i
+    rex = 0
+    if 0x40 <= data[j] <= 0x4F:
+        rex = data[j]
+        j += 1
+    if j >= n or data[j] not in (0x89, 0x8B):
+        return 0
+    opcode = data[j]
+    decoded = _modrm(data, j + 1)
+    if decoded is None:
+        return 0
+    length, mod, reg, rm, _disp = decoded
+    reg_full = reg + (8 if rex & 4 else 0)
+    if mod == 3:
+        destination: Optional[int] = rm + (8 if rex & 1 else 0) if opcode == 0x89 else reg_full
+    else:
+        if rm != 4 or rex & 3:
+            return 0
+        sib = data[j + 2]  # present: _modrm decoded it for rm == 4
+        if (sib & 7) != 4 or ((sib >> 3) & 7) != 4:
+            return 0  # only [rsp] / [rsp+disp], without an index
+        destination = None if opcode == 0x89 else reg_full
+    if destination in _PROTECTED_REGISTERS:
+        return 0
+    return j + 1 + length - i
+
+
 def _match_x64_immediate(data: bytes, p: int, base: int) -> Optional[SyscallStub]:
     """Match an immediate-SSN stub around the ``mov r10, rcx`` at ``p``."""
     forms = []
-    if _is_mov_eax_imm16(data, p + 3):
-        forms.append((p, data[p + 4] | (data[p + 5] << 8), p + 8, data.startswith(_PROLOGUE_MASM, p)))
-    if _is_mov_eax_imm16(data, p - 5):
-        forms.append((p - 5, data[p - 4] | (data[p - 3] << 8), p + 3, False))
+    after, ssn_after = _ssn_load(data, p + 3)
+    if after:
+        forms.append((p, ssn_after, p + 3 + after, after == 5 and data.startswith(_PROLOGUE_MASM, p)))
+    for size in (5, 7):
+        before, ssn_before = _ssn_load(data, p - size)
+        if before == size:
+            forms.append((p - size, ssn_before, p + 3, False))
     for start, ssn, i, canonical in forms:
         i, fillers_canonical = _skip_x64_fillers(data, i)
         transfer = _x64_transfer(data, i, base)
+        moves = 0
+        if transfer is None:
+            j = i
+            while moves < _MAX_ARGUMENT_MOVES:
+                step = _argument_move(data, j)
+                if not step:
+                    break
+                j += step
+                moves += 1
+            if moves and (data.startswith(_SYSCALL, j) or data.startswith(_INT2E, j)):
+                i, transfer = j, _x64_transfer(data, j, base)
         if transfer is None:
             continue
         kind, length, score, detail = transfer
         if kind == KIND_DIRECT and not (canonical and fillers_canonical):
             score = min(score, 0.9)
+        if moves:
+            score = min(score, 0.85)
+            detail += f" after {moves} argument move(s)"
         return SyscallStub(start, ssn, kind, data[start:i + length], score, detail)
     return None
 
@@ -415,6 +536,11 @@ def _decode_dynamic_load(data: bytes, i: int) -> int:
     return j - i + length
 
 
+#: ``mov rcx, [rsp+8]; mov rdx, [rsp+10h]; mov r8, [rsp+18h]; mov r9, [rsp+20h]``: the argument registers
+#: restored from the home space after a call that produced the SSN (the SysWhispers3 "jumper" shape).
+_HOME_SPACE_RESTORE = bytes.fromhex("488b4c2408488b5424104c8b4424184c8b4c2420")
+
+
 def _match_x64_dynamic(data: bytes, p: int, base: int) -> Optional[SyscallStub]:
     """Match a run-time-SSN stub around the ``mov r10, rcx`` at ``p``."""
     start = p
@@ -432,13 +558,16 @@ def _match_x64_dynamic(data: bytes, p: int, base: int) -> Optional[SyscallStub]:
     if transfer is None:
         return None
     kind, length, _score, detail = transfer
+    how = "EAX loaded from a non-immediate operand" if load else "EAX set before the stub"
     if kind == KIND_DIRECT:
         score = 0.7 if load else 0.6
     elif load:
         score = 0.6
+    elif p >= len(_HOME_SPACE_RESTORE) and data.startswith(_HOME_SPACE_RESTORE, p - len(_HOME_SPACE_RESTORE)):
+        start, score = p - len(_HOME_SPACE_RESTORE), 0.6
+        how = "EAX set by a call before the argument registers are restored from the home space"
     else:
         return None  # bare "mov r10, rcx; jmp ..." is not specific enough
-    how = "EAX loaded from a non-immediate operand" if load else "EAX set before the stub"
     return SyscallStub(start, SSN_UNKNOWN, KIND_DYNAMIC, data[start:i + length], score,
                        f"SSN chosen at run time ({how}); {detail}")
 
@@ -731,6 +860,79 @@ def _imm32_operand_start(data: bytes, p: int) -> Optional[int]:
     return None
 
 
+_ZW_WORD = re.compile(b"\x5a\x77")  # 'Zw' read as a little-endian word (775Ah)
+#: Opcode of ``mov r32/r64, r/m`` (8B) or ``movsxd r64, r/m32`` (63) with a ``[reg+disp8]`` or ``[reg+disp32]``
+#: operand.  The lookahead keeps every match one byte long, so no match can hide the start of another.
+_EXPORT_READ_CANDIDATE = re.compile(b"[\x8b\x63](?=[\x40-\xbf])")
+
+
+def _zw_compare(data: bytes, p: int) -> Optional[int]:
+    """Start of a compare whose immediate is the ``'Zw'`` word at ``data[p:p+2]``, or ``None``.
+
+    Accepted: ``cmp ax, 775Ah`` (66 3D), ``cmp eax, 775Ah`` (3D, after a ``movzx``) and
+    ``cmp r/m16, 775Ah`` (66 [REX] 81 /7).
+    """
+    if p >= 2 and data[p - 2] == 0x66 and data[p - 1] == 0x3D:
+        return p - 2
+    if p >= 1 and data[p - 1] == 0x3D and data[p + 2:p + 4] == b"\x00\x00":
+        return p - 1
+    for k in range(1, 8):  # length of the ModRM/SIB/displacement bytes
+        s = p - 1 - k
+        if s < 1:
+            break
+        if data[s] != 0x81:
+            continue
+        decoded = _modrm(data, s + 1)
+        if decoded is None or decoded[0] != k or decoded[2] != 7:
+            continue
+        prefix = s - 1
+        if 0x40 <= data[prefix] <= 0x4F and prefix >= 1 and data[prefix - 1] == 0x66:
+            return prefix - 1
+        if data[prefix] == 0x66:
+            return prefix
+    return None
+
+
+def _is_export_read(data: bytes, m: "re.Match[bytes]") -> Optional[int]:
+    """End of the ``[reg+3Ch]`` (``e_lfanew``) or ``[reg+88h]`` (x64 export directory RVA) load at ``m``."""
+    decoded = _modrm(data, m.start() + 1)
+    if decoded is None:
+        return None
+    length, mod, _reg, _rm, disp = decoded
+    if (mod == 1 and disp == 0x3C) or (mod == 2 and disp == 0x88):
+        return m.start() + 1 + length
+    return None
+
+
+class _ExportReadEvidence:
+    """Whether ``[lo, hi)`` holds a whole :func:`_is_export_read` load, for windows whose ``lo`` never
+    decreases; every candidate byte is decoded once (as :class:`_ExtractionEvidence`)."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._matches: Optional[Iterator["re.Match[bytes]"]] = None
+        self._next = 0
+        self._hits: Deque[Tuple[int, int]] = deque()
+
+    def __call__(self, lo: int, hi: int) -> bool:
+        while self._hits and self._hits[0][0] < lo:
+            self._hits.popleft()
+        if self._next < lo:
+            self._matches, self._next = _EXPORT_READ_CANDIDATE.finditer(self._data, lo), lo
+        elif self._matches is None:
+            self._matches = _EXPORT_READ_CANDIDATE.finditer(self._data, self._next)
+        while self._next < hi:
+            m = next(self._matches, None)
+            if m is None:
+                self._next = len(self._data) + 1
+                break
+            self._next = m.start() + 1
+            end = _is_export_read(self._data, m)
+            if end is not None:
+                self._hits.append((m.start(), end))
+        return any(start < hi and end <= hi for start, end in self._hits)
+
+
 def _find_hells_gate(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]:
     spans = sorted((s.offset, s.end) for s in stubs)
     starts = [a for a, _b in spans]
@@ -739,9 +941,9 @@ def _find_hells_gate(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]
         k = bisect_left(starts, p + 1) - 1
         return k >= 0 and spans[k][0] <= p < spans[k][1]
 
-    candidates: List[Tuple[int, int, str]] = []
+    candidates: List[Tuple[int, int, str, bool]] = []  # (start, end, how, sorted-Zw compare)
 
-    def add(candidate: Tuple[int, int, str]) -> None:
+    def add(candidate: Tuple[int, int, str, bool]) -> None:
         candidates.append(candidate)
         if len(candidates) > MAX_RESOLVER_CANDIDATES:
             raise ParseError(f"more than {MAX_RESOLVER_CANDIDATES} resolver candidates; refusing to continue")
@@ -751,19 +953,34 @@ def _find_hells_gate(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]
         if not covered(pos):
             start = _imm32_operand_start(data, pos)
             if start is not None:
-                add((start, pos + 4, "4C 8B D1 B8 stub signature used as an immediate"))
+                add((start, pos + 4, "4C 8B D1 B8 stub signature used as an immediate", False))
         pos = data.find(_SIGNATURE, pos + 1)
     for start, end in _signature_compare_clusters(data):
         if not covered(start):
-            add((start, end, "byte compares against 4C 8B D1 B8"))
+            add((start, end, "byte compares against 4C 8B D1 B8", False))
+    for m in _windowed_finditer(_ZW_WORD, data, 0, len(data), 2):
+        start = _zw_compare(data, m.start())
+        if start is not None and not covered(start):
+            add((start, m.end() + (2 if data[start] == 0x3D else 0), "compares export names with 'Zw'", True))
     candidates.sort()
     found: List[SyscallStub] = []
     last_reported = -_HG_AFTER
     extraction_evidence = _ExtractionEvidence(data)  # candidates are sorted, so every lo is >= the last
-    for start, end, how in candidates:
+    export_evidence = _ExportReadEvidence(data)
+    for start, end, how, sorted_zw in candidates:
         if start < last_reported + _HG_AFTER:
             continue
         lo, hi = max(0, start - _HG_BEFORE), min(len(data), start + _HG_AFTER)
+        if sorted_zw:
+            if not export_evidence(lo, hi):
+                continue
+            found.append(SyscallStub(start, SSN_UNKNOWN, KIND_HELLS_GATE, data[start:min(end, start + MAX_STUB_SPAN)],
+                                     0.75, f"sorted-Zw SSN resolver: {how}; reads the export directory "
+                                           "([reg+3Ch] / [reg+88h])"))
+            last_reported = start
+            if len(found) > MAX_STUBS:
+                raise ParseError(f"more than {MAX_STUBS} resolver sites; refusing to continue")
+            continue
         if not extraction_evidence(lo, hi):
             continue
         evidence = [how, "reads the SSN bytes of a stub"]
@@ -913,6 +1130,52 @@ def detect_stubs(data: BytesLike, arch: str = "x64", *, base: int = 0, recover_h
     return _finalize(stubs)
 
 
+_TRANSFER_SITE_RE = MappingProxyType({
+    "x64": re.compile(re.escape(_SYSCALL) + b"|" + re.escape(_INT2E)),
+    "x86": re.compile(re.escape(_SYSENTER) + b"|" + re.escape(_INT2E)),
+})
+
+
+def find_transfer_sites(data: BytesLike, arch: str = "x64", *, stubs: Iterable[SyscallStub] = (),
+                        limit: int = MAX_TRANSFER_SITES) -> Tuple[List[int], bool]:
+    """Offsets of ``syscall`` / ``int 2Eh`` (x64) or ``sysenter`` / ``int 2Eh`` (x86) byte sequences that no
+    stub in ``stubs`` explains, in ascending order, and whether ``limit`` stopped the search.
+
+    ``stubs`` may hold :class:`SyscallStub` objects or anything else with an ``offset`` relative to
+    ``data`` (such as resolved findings).  A sequence is explained when it starts within :data:`MAX_STUB_SPAN` bytes after a stub's offset (this
+    covers the stub itself, ntdll's trailing ``int 2Eh`` path and the ``syscall`` of a hooked slot).  The
+    offsets are raw byte matches, not decoded instructions: callers that can disassemble should keep only
+    those at instruction starts.
+    """
+    if not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
+    buf = as_bytes(data, limit=MAX_SCAN_BYTES)
+    pattern = _TRANSFER_SITE_RE[normalize_arch(arch)]
+    windows = merge_windows((s.offset, s.offset + MAX_STUB_SPAN) for s in stubs)
+    starts = [a for a, _b in windows]
+    sites: List[int] = []
+    for m in _windowed_finditer(pattern, buf, 0, len(buf), 2):
+        p = m.start()
+        k = bisect_left(starts, p + 1) - 1
+        if k >= 0 and p < windows[k][1]:
+            continue
+        if len(sites) >= limit:
+            return sites, True
+        sites.append(p)
+    return sites, False
+
+
+def merge_windows(windows: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Sorted, non-overlapping union of the half-open ``(start, end)`` windows."""
+    merged: List[Tuple[int, int]] = []
+    for start, end in sorted(w for w in windows if w[1] > w[0]):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def match_stub_at(data: BytesLike, offset: int = 0, arch: str = "x64", *, base: int = 0) -> Optional[SyscallStub]:
     """Match one stub that starts exactly at ``offset`` (no scanning, no heuristics).
 
@@ -927,11 +1190,12 @@ def match_stub_at(data: BytesLike, offset: int = 0, arch: str = "x64", *, base: 
     if _is_prologue(buf, offset):
         attempts = (_match_x64_immediate, _match_x64_dynamic)
         prologue = offset
-    elif _is_mov_eax_imm16(buf, offset) and _is_prologue(buf, offset + 5):
-        attempts = (_match_x64_immediate,)
-        prologue = offset + 5
     else:
-        return None
+        load, _ssn = _ssn_load(buf, offset)
+        if not load or not _is_prologue(buf, offset + load):
+            return None
+        attempts = (_match_x64_immediate,)
+        prologue = offset + load
     for attempt in attempts:
         stub = attempt(buf, prologue, base)
         if stub is not None and stub.offset == offset:

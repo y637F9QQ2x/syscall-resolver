@@ -129,3 +129,25 @@ def test_database_markdown_caps_build_and_name_lists():
     small.add_table("b2-x64", {1: "NtTwo"})
     small.add_table("b3-x64", {1: "NtTwo"})
     assert "| 0x1 | NtOne (b1-x64); NtTwo (b2-x64, b3-x64) |" in R.database_markdown(small)
+
+
+def test_sorted_zw_resolver_comment_and_line_removal():
+    zw = result(ssn=-1, names=[], kind="hells_gate", confidence=0.75,
+                detail="sorted-Zw SSN resolver: compares export names with 'Zw'")
+    assert R.format_comment(zw) == "[syscall-resolver] sorted-Zw SSN resolver (hells_gate, confidence 0.75)"
+    line = R.format_comment(result())
+    assert R.remove_resolver_lines(None) == "" and R.remove_resolver_lines("") == ""
+    assert R.remove_resolver_lines(line) == ""
+    assert R.remove_resolver_lines("my note\n" + line) == "my note"
+    assert R.remove_resolver_lines("a\n" + line + "\nb\n\n" + line) == "a\nb"
+    assert R.remove_resolver_lines("untouched\n  [syscall-resolver] indented") == "untouched\n  [syscall-resolver] indented"
+
+
+def test_truncated_reports_say_at_least():
+    rows = [result(), result(address=0x140001020)]
+    md = R.results_markdown(rows, title="Scan", truncated=True)
+    text = R.results_plaintext(rows, title="Scan", truncated=True)
+    assert "- at least 2 findings (direct 2); 2 with a resolved name" in md
+    assert "at least 2 findings (direct 2); 2 with a resolved name" in text
+    assert R.results_markdown(rows, title="Scan") == R.results_markdown(rows, title="Scan", truncated=False)
+    assert "- 2 findings (direct 2)" in R.results_markdown(rows, title="Scan")

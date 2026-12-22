@@ -19,11 +19,11 @@ packages.
 
 | Kind | Architecture | Byte pattern | SSN |
 |---|---|---|---|
-| `direct` | x64 | `mov r10, rcx; mov eax, SSN; syscall` as in ntdll/win32u (with the `test byte ptr [7FFE0308h], 1; jne` check), also with `int 2Eh`, with `mov eax` first, with the `49 89 CA` encoding of `mov r10, rcx`, or with up to four NOP-style padding instructions | immediate |
-| `indirect` | x64 | the same SSN load followed by `jmp rel32`, `jmp qword ptr [rip+X]`, `jmp reg` or `mov reg, imm64; jmp reg`. When the target can be computed from the scanned bytes it is checked for a `syscall; ret` gadget | immediate |
+| `direct` | x64 | `mov r10, rcx; mov eax, SSN; syscall` as in ntdll/win32u (with the `test byte ptr [7FFE0308h], 1; jne` check), also with `int 2Eh`, with `mov eax` first, with `mov rax, SSN` (`48 C7 C0`) as the load, with the `49 89 CA` encoding of `mov r10, rcx`, or with up to four NOP-style padding instructions. Up to three argument moves (register to register, or to and from `[rsp+X]`) that write neither EAX/RAX, RSP nor R10 may sit before the `syscall` / `int 2Eh`; such stubs score at most 0.85 | immediate |
+| `indirect` | x64 | the same SSN load followed by `jmp rel32`, `jmp qword ptr [rip+X]`, `jmp qword ptr [reg]` / `[reg+X]`, `jmp reg`, `mov reg, imm64; jmp reg`, or a `jmp rel8` that lands on a `syscall; ret` gadget. When the target can be computed from the scanned bytes it is checked for a `syscall; ret` gadget | immediate |
 | `hooked` | x64 | a slot in an array of ntdll-style stubs whose start was overwritten by `jmp rel32`, `jmp [rip+X]`, `mov rax/r11, imm64; jmp`, `push imm32; ret` or a jump after `mov r10, rcx` / `mov eax, SSN`, while the original `syscall` is still in the slot | inferred from clean neighbouring stubs (the Halo's Gate idea); the stride is learned from the array |
-| `dynamic` | x64 | `mov r10, rcx` + `syscall` where EAX is not an immediate (Hell's Gate `HellDescent`, SysWhispers2-style stubs) | not known statically |
-| `hells_gate` | x64 | the `4C 8B D1 B8` stub signature as the immediate of a `cmp`/`mov`/`push`, or as four byte compares, next to reads of a stub's SSN bytes (`[reg+4]`, `[reg+5]`, `cmp byte [reg+6/7], 0`); hook checks (`cmp byte [..], 0E9h`) or 0x20-stride arithmetic raise the score | not known statically |
+| `dynamic` | x64 | `mov r10, rcx` + `syscall` where EAX is not an immediate (Hell's Gate `HellDescent`, SysWhispers2-style stubs), and `mov r10, rcx; jmp reg` right after the four argument registers are restored from the home space (`mov rcx, [rsp+8]` ... `mov r9, [rsp+20h]`, the SysWhispers3 "jumper" shape) | not known statically |
+| `hells_gate` | x64 | the `4C 8B D1 B8` stub signature as the immediate of a `cmp`/`mov`/`push`, or as four byte compares, next to reads of a stub's SSN bytes (`[reg+4]`, `[reg+5]`, `cmp byte [reg+6/7], 0`); hook checks (`cmp byte [..], 0E9h`) or 0x20-stride arithmetic raise the score. The kind also covers sorted-Zw resolvers (SysWhispers2/3, FreshyCalls): a compare of an export name with the word `'Zw'` (`cmp word ptr [..], 775Ah`, `cmp ax, 775Ah` or `cmp eax, 775Ah`) with an export-directory read (`[reg+3Ch]` or `[reg+88h]`) up to 64 bytes before or 160 bytes after it; their comment says "sorted-Zw SSN resolver" | not known statically |
 | `sysenter` | x86 | `mov eax, SSN; [mov edx, esp]; sysenter`, the same through a `call` to a sysenter helper, and `mov edx, 7FFE0300h; call [edx]` (or `call edx`) | immediate |
 | `int2e` | x86 | `mov eax, SSN; [lea edx, [esp+4]]; int 2Eh` (also through a `call`) | immediate |
 | `wow64` | x86 | `mov eax, imm32; mov edx, imm32; call edx` (Windows 10/11 WoW64 ntdll) or `call dword ptr fs:[0C0h]` | low 16 bits of the immediate |
@@ -52,7 +52,9 @@ taken from Windows files. Add the tables you need from your own files:
   `Nt*`/`Zw*` stub; for ntdll the address order of the `Zw*` exports is used as
   a cross-check and to fill numbers whose user-mode stub is not a system call
   (`NtQuerySystemTime` on x64). The table is identified by the DLL's file
-  version, e.g. `10.0.26100.9818-x64`.
+  version, e.g. `10.0.26100.9818-x64`. A DLL dumped from memory
+  (section-aligned layout) is read as a loaded image when the file layout
+  gives no SSNs; the log says so.
 - Tables added this way live for the session. *Export SSN Database...* saves
   them to a `.json.gz` file; list such files in the `databasePaths` setting to
   merge them before every scan, or add one with *Load SSN Table From File...*.
@@ -79,13 +81,31 @@ All changes of one scan form a single undo step.
   comment text is kept.
 - A `Syscall` tag with the same text: an address tag when a function covers the
   address (visible in the function views), a data tag otherwise. Re-scans
-  refresh it instead of adding another one.
+  refresh it instead of adding another one. *Remove Syscall Resolver
+  Annotations* removes these comment lines and tags again.
 - A function that starts exactly at a stub with one unambiguous name is renamed
   to that name (with an `_<address>` suffix if the name is taken), but only
   while it still has an analysis-generated `sub_...` name. User, export, import
   and debug-info names are never changed.
 - Such a function also gets the prototype from Binary Ninja's `ntdll.dll` type
   library (`Nt*` or `Zw*` spelling) if it has no user type yet.
+
+## The scan report
+
+Besides the table of findings, the report (and the log) states:
+
+- how many findings the `minConfidence` setting hid;
+- for findings with an SSN whose numbering (`x64`, `wow64` or `x86`) no
+  selected table has, that they have no name and carry the 0.5 no-name factor
+  in their confidence;
+- `syscall` / `int 2Eh` (x64) or `sysenter` / `int 2Eh` (x86) instructions
+  that no finding explains, with their count and the first 10 addresses: shared
+  `syscall; ret` gadgets, `sysenter` helpers or stub shapes the detectors do
+  not know. Only byte matches at an instruction start inside a function count,
+  so the list stays empty for code that Binary Ninja has not analysed. The
+  search stops after 10000 matches per 1 MiB region, and the count is then
+  printed as "at least N";
+- "at least N findings" when the scan stopped at its cap of 250000 findings.
 
 ## Commands
 
@@ -99,6 +119,8 @@ Under **Plugins > Syscall Resolver**:
 | Load SSN Table From File... | Add an ntdll.dll / win32u.dll file or an SSN database file to the session. A database file is added completely or, if one of its builds conflicts with the session, not at all. |
 | Export SSN Database... | Save the tables of the configured database files and of this session as one database: gzip-compressed JSON unless the file name ends in `.json`. |
 | Show SSN Database | Report the known builds and the SSNs whose names differ between builds. |
+| Remove SSN Table From Session... | Choose one build that *Build SSN Table From This View* or *Load SSN Table From File...* added and drop it from the session (files listed in `databasePaths` are not affected). |
+| Remove Syscall Resolver Annotations | Remove the `[syscall-resolver]` comment lines (other comment text is kept) and the `Syscall` tags this plugin wrote, as one undo step. Function names and prototypes are left as they are, because they cannot be told apart from your own edits. |
 
 Every command except the file dialogs runs as a cancellable background task
 with progress in the status bar. A scan can also be cancelled while it
@@ -115,7 +137,7 @@ Group *Syscall Resolver* (`syscall_resolver.*`):
 | Key | Title | Default | Meaning |
 |---|---|---|---|
 | `build` | Windows build | empty | Restrict naming to matching builds: an exact id (`10.0.26100.9818-x64`), a version (`10.0.26100.9818`), a build number (`26100`) or `build.revision` (`26100.9818`). An unknown value is reported and ignored. |
-| `minConfidence` | Minimum confidence | 0.0 | Drop findings below this confidence. |
+| `minConfidence` | Minimum confidence | 0.0 | Drop findings below this confidence; the report says how many were hidden. |
 | `executableOnly` | Scan executable segments only | true | Scan executable segments only. |
 | `addComments` | Add comments | true | Write comments. |
 | `addTags` | Add tags | true | Write tags. |
@@ -139,7 +161,13 @@ Group *Syscall Resolver* (`syscall_resolver.*`):
   load a native 32-bit ntdll.dll.
 - Hooked-stub recovery needs at least three clean stubs in a regular array.
 - The resolver heuristic targets the code shapes that common compilers emit
-  for Hell's Gate-like loops; obfuscated resolvers can be missed.
+  for Hell's Gate-like loops and sorted-Zw resolvers; obfuscated resolvers can
+  be missed.
+- SysWhispers (v1) stubs that select one of several per-build SSNs with
+  version checks are not decoded: their shared `mov r10, rcx; syscall`
+  epilogue is reported as `dynamic`.
+- Removing annotations does not undo renames or prototypes; use Binary
+  Ninja's undo for those.
 - ARM64 is not supported. Prototypes exist only for functions that Binary
   Ninja's `ntdll.dll` type library describes (not for `NtUser*`/`NtGdi*`).
 - The Binary Ninja glue is tested against an offline fake of the Binary Ninja

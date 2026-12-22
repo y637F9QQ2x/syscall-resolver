@@ -696,3 +696,274 @@ def test_hells_gate_evidence_index_matches_the_window_scan():
             assert index(lo, hi) == S._ssn_extraction_evidence(data, lo, hi), (data.hex(), lo, hi)
             lo += rng.randrange(0, 30) if rng.random() < 0.8 else rng.randrange(30, 200)
     assert S._ExtractionEvidence(b"")(0, 0) is False
+
+
+# --------------------------------------------------------------------------- shapes added after 1.0.5
+
+HOME_RESTORE = bytes.fromhex("48 8b 4c 24 08 48 8b 54 24 10 4c 8b 44 24 18 4c 8b 4c 24 20")
+
+
+@pytest.mark.parametrize("jump, detail", [("41 ff e3", "jmp r11"), ("41 ff e7", "jmp r15"), ("ff e0", "jmp rax")])
+def test_syswhispers3_jumper_is_dynamic(jump, detail):
+    code = PAD + HOME_RESTORE + bytes.fromhex("4c 8b d1") + bytes.fromhex(jump) + b"\xc3"
+    stub = only(S.detect_stubs(code))
+    assert (stub.kind, stub.ssn, stub.offset, stub.score) == ("dynamic", S.SSN_UNKNOWN, 8, 0.6)
+    assert stub.instruction_bytes == code[8:-1] and stub.detail.endswith(detail)
+    assert "restored from the home space" in stub.detail
+
+
+@pytest.mark.parametrize("code", [
+    HOME_RESTORE[5:] + bytes.fromhex("4c 8b d1 41 ff e3"),  # only three registers restored
+    HOME_RESTORE[:-1] + b"\x28" + bytes.fromhex("4c 8b d1 41 ff e3"),  # mov r9, [rsp+28h]
+    HOME_RESTORE + bytes.fromhex("90 4c 8b d1 41 ff e3"),  # not immediately before mov r10, rcx
+    HOME_RESTORE + bytes.fromhex("4c 8b d1 eb 02 cc cc c3"),  # a short jump that is not to a gadget
+])
+def test_jumper_lookalikes_are_rejected(code):
+    assert S.detect_stubs(code) == []
+
+
+def test_jmp_rel8_counts_only_onto_a_syscall_ret_gadget():
+    stub = only(S.detect_stubs(STUB_HEAD + bytes.fromhex("eb 02 cc cc 0f 05 c3"), find_resolvers=False))
+    assert (stub.kind, stub.ssn, stub.score) == ("indirect", 0x18, 0.9)
+    assert stub.detail == "jmp rel8 to a syscall;ret gadget at offset 0xc"
+    assert stub.instruction_bytes == STUB_HEAD + b"\xeb\x02"
+    backwards = bytes.fromhex("0f 05 c3") + STUB_HEAD + bytes.fromhex("eb f3")
+    assert only(S.detect_stubs(backwards)).detail.endswith("gadget at offset 0x0")
+    for tail in ("eb 02 cc cc 0f 05 90", "eb 7f", "eb 80", "eb"):  # not a gadget, outside, truncated
+        assert S.detect_stubs(STUB_HEAD + bytes.fromhex(tail)) == [], tail
+    # Ordinary code: a register load and a short jump to an epilogue (seen in System32 DLLs).
+    assert S.detect_stubs(bytes.fromhex("8b c1 4c 8b d1 eb 06 cc cc cc cc cc cc 48 83 c4 28 c3")) == []
+
+
+@pytest.mark.parametrize("tail, detail", [
+    ("ff 20", "jmp qword ptr [rax]"),
+    ("41 ff 23", "jmp qword ptr [r11]"),
+    ("ff 63 08", "jmp qword ptr [rbx+0x8]"),
+    ("41 ff a3 00 01 00 00", "jmp qword ptr [r11+0x100]"),
+    ("ff 63 f8", "jmp qword ptr [rbx-0x8]"),
+    ("ff 24 24", "jmp qword ptr [memory operand]"),
+    ("ff 64 24 08", "jmp qword ptr [memory operand]"),
+])
+def test_jmp_through_memory(tail, detail):
+    stub = only(S.detect_stubs(STUB_HEAD + bytes.fromhex(tail)))
+    assert (stub.kind, stub.ssn, stub.score, stub.detail) == ("indirect", 0x18, 0.8, detail)
+    assert stub.instruction_bytes == STUB_HEAD + bytes.fromhex(tail)
+
+
+@pytest.mark.parametrize("tail", [
+    "ff 10",  # call qword ptr [rax]
+    "ff 30",  # push qword ptr [rax]
+    "41 ff 13",  # call qword ptr [r11]
+    "ff 63",  # truncated displacement
+    "41 ff",  # truncated ModRM
+    "41 ff 25 00 00 00 00",  # REX.B with a RIP-relative operand is not decoded
+])
+def test_jmp_memory_lookalikes_are_rejected(tail):
+    assert S.detect_stubs(STUB_HEAD + bytes.fromhex(tail)) == []
+
+
+@pytest.mark.parametrize("code, offset", [
+    ("4c 8b d1 48 c7 c0 18 00 00 00 0f 05 c3", 0),
+    ("48 c7 c0 18 00 00 00 4c 8b d1 0f 05 c3", 0),
+    ("cc cc 48 c7 c0 18 00 00 00 49 89 ca 0f 05", 2),
+])
+def test_mov_rax_imm32_loads_the_ssn(code, offset):
+    stub = only(S.detect_stubs(bytes.fromhex(code)))
+    assert (stub.offset, stub.ssn, stub.kind, stub.score) == (offset, 0x18, "direct", 0.9)
+
+
+@pytest.mark.parametrize("code", [
+    "4c 8b d1 48 c7 c0 18 00 01 00 0f 05",  # upper 16 bits set
+    "4c 8b d1 48 c7 c0 18 00 00 80 0f 05",  # negative (sign-extended)
+    "4c 8b d1 48 c7 c1 18 00 00 00 0f 05",  # mov rcx, imm32
+    "4c 8b d1 48 c7 c0 18 00 00",  # truncated
+])
+def test_mov_rax_imm32_lookalikes(code):
+    assert [s for s in S.detect_stubs(bytes.fromhex(code)) if s.ssn_known] == []
+
+
+def test_match_stub_at_mov_rax_imm32_before_the_prologue():
+    data = bytes.fromhex("48 c7 c0 18 00 00 00 4c 8b d1 0f 05 c3")
+    assert S.match_stub_at(data, 0).ssn == 0x18
+    assert not S.match_stub_at(data, 7).ssn_known  # as for "mov eax, SSN" first: the immediate is not seen
+    assert S.match_stub_at(bytes.fromhex("48 c7 c0 18 00 00 00 90 0f 05"), 0) is None
+
+
+@pytest.mark.parametrize("moves, count", [
+    ("48 8b f2", 1),  # mov rsi, rdx
+    ("8b f2 4c 8b c9", 2),  # mov esi, edx; mov r9, rcx
+    ("48 89 54 24 10 4c 8b 44 24 28 48 89 d6", 3),  # mov [rsp+10h], rdx; mov r8, [rsp+28h]; mov rsi, rdx
+    ("48 8b 0c 24", 1),  # mov rcx, [rsp]
+])
+def test_argument_moves_before_syscall(moves, count):
+    code = bytes.fromhex("b8 18 00 00 00 4c 8b d1") + bytes.fromhex(moves) + bytes.fromhex("0f 05 c3")
+    stub = only(S.detect_stubs(code))
+    assert (stub.offset, stub.ssn, stub.kind, stub.score) == (0, 0x18, "direct", 0.85)
+    assert stub.detail == f"syscall after {count} argument move(s)"
+    assert stub.instruction_bytes == code[:-1]
+    after = only(S.detect_stubs(STUB_HEAD + bytes.fromhex(moves) + bytes.fromhex("cd 2e")))
+    assert (after.score, after.detail) == (0.85, f"int 2Eh after {count} argument move(s)")
+
+
+@pytest.mark.parametrize("moves", [
+    "48 8b f2 48 8b f2 48 8b f2 48 8b f2",  # four moves
+    "8b c2",  # mov eax, edx (overwrites the SSN)
+    "48 89 d0",  # mov rax, rdx
+    "4c 8b d2",  # mov r10, rdx
+    "4d 89 c2",  # mov r10, r8
+    "48 8b e0",  # mov rsp, rax
+    "48 8b 48 08",  # mov rcx, [rax+8]: not the stack
+    "4a 8b 0c 24",  # REX.X set
+    "48 8b 0c 04",  # [rsp+rax]: an index
+    "48 8b 0c 25 00 00 00 00",  # absolute address
+    "48 8b",  # truncated
+    "66 8b f2",  # operand-size prefix
+])
+def test_argument_move_lookalikes(moves):
+    code = STUB_HEAD + bytes.fromhex(moves) + bytes.fromhex("0f 05 c3")
+    assert [s for s in S.detect_stubs(code) if s.ssn_known] == []
+
+
+def test_argument_moves_are_not_accepted_before_a_jump():
+    assert S.detect_stubs(STUB_HEAD + bytes.fromhex("48 8b f2 41 ff e3")) == []
+
+
+ZW_EXPORT_READS = bytes.fromhex("48 63 41 3c 8b 84 08 88 00 00 00")  # movsxd rax, [rcx+3Ch]; mov eax, [rax+rcx+88h]
+
+
+@pytest.mark.parametrize("compare", [
+    "66 81 38 5a 77",  # cmp word ptr [rax], 775Ah
+    "66 41 81 38 5a 77",  # cmp word ptr [r8], 775Ah
+    "66 81 7c 24 08 5a 77",  # cmp word ptr [rsp+8], 775Ah
+    "66 81 f9 5a 77",  # cmp cx, 775Ah
+    "66 3d 5a 77",  # cmp ax, 775Ah
+    "3d 5a 77 00 00",  # cmp eax, 775Ah (after movzx)
+])
+def test_sorted_zw_resolver(compare):
+    code = PAD + ZW_EXPORT_READS + bytes.fromhex("90 0f b7 02") + bytes.fromhex(compare) + bytes.fromhex("75 10 c3")
+    stub = only(S.detect_stubs(code))
+    start = len(PAD) + len(ZW_EXPORT_READS) + 4
+    assert (stub.kind, stub.ssn, stub.offset, stub.score) == ("hells_gate", S.SSN_UNKNOWN, start, 0.75)
+    assert stub.instruction_bytes == bytes.fromhex(compare)
+    assert stub.detail.startswith("sorted-Zw SSN resolver: compares export names with 'Zw'")
+
+
+@pytest.mark.parametrize("reads", ["8b 41 3c", "8b 84 08 88 00 00 00", "48 63 48 3c"])
+def test_one_export_directory_read_is_enough(reads):
+    code = bytes.fromhex(reads) + bytes.fromhex("66 81 3a 5a 77 c3")
+    assert only(S.detect_stubs(code)).kind == "hells_gate"
+    after = bytes.fromhex("66 81 3a 5a 77") + b"\x90" * 100 + bytes.fromhex(reads)
+    assert only(S.detect_stubs(after)).kind == "hells_gate"
+
+
+@pytest.mark.parametrize("code", [
+    bytes.fromhex("66 81 3a 5a 77 c3"),  # no export-directory read
+    ZW_EXPORT_READS + b"\x90" * 64 + bytes.fromhex("66 81 3a 5a 77"),  # read too far before
+    bytes.fromhex("66 81 3a 5a 77") + b"\x90" * 160 + ZW_EXPORT_READS,  # read too far after
+    ZW_EXPORT_READS + bytes.fromhex("66 81 02 5a 77"),  # add word ptr [rdx], 775Ah
+    ZW_EXPORT_READS + bytes.fromhex("3d 5a 77 01 00"),  # cmp eax, 1775Ah
+    ZW_EXPORT_READS + bytes.fromhex("81 3a 5a 77 00 00"),  # cmp dword ptr [rdx], 775Ah (no 66 prefix)
+    ZW_EXPORT_READS + b"\x00ZwClose\x00ZwOpenFile\x00",  # export names as data
+    ZW_EXPORT_READS + bytes.fromhex("8b 41 3d 66 81 3a 5b 77"),  # another word
+    bytes.fromhex("8b 41 3c")[:2] + bytes.fromhex("66 81 3a 5a 77"),  # read cut short
+    b"\x5a\x77" + ZW_EXPORT_READS,  # the word at the very start
+])
+def test_sorted_zw_lookalikes(code):
+    assert [s for s in S.detect_stubs(code) if s.kind == "hells_gate"] == []
+
+
+def test_sorted_zw_compare_inside_a_stub_or_near_a_resolver_is_not_reported_twice():
+    resolver = bytes.fromhex("81 38 4c 8b d1 b8 75 10") + SSN_EXTRACT
+    both = resolver + ZW_EXPORT_READS + bytes.fromhex("66 81 3a 5a 77")
+    assert [s.detail.split(":")[0] for s in S.detect_stubs(both)] == ["Hell's Gate-style SSN resolver"]
+    assert S.detect_stubs(both, find_resolvers=False) == []
+    assert S.detect_stubs(ZW_EXPORT_READS + bytes.fromhex("66 3d 5a 77"), "x86") == []
+
+
+def test_sorted_zw_candidates_count_toward_the_resolver_cap(monkeypatch):
+    monkeypatch.setattr(S, "MAX_RESOLVER_CANDIDATES", 3)
+    S.detect_stubs(bytes.fromhex("66 3d 5a 77") * 3)
+    with pytest.raises(ParseError, match="resolver candidates"):
+        S.detect_stubs(bytes.fromhex("66 3d 5a 77") * 4)
+
+
+def test_sorted_zw_resolvers_are_capped_by_max_stubs(monkeypatch):
+    monkeypatch.setattr(S, "MAX_STUBS", 1)
+    code = (ZW_EXPORT_READS + bytes.fromhex("66 3d 5a 77") + b"\x90" * 200) * 3
+    with pytest.raises(ParseError, match="resolver sites"):
+        S.detect_stubs(code)
+
+
+def test_export_read_index_matches_a_window_scan():
+    rng = random.Random(0x5EED0200)
+    alphabet = bytes((0x8B, 0x63, 0x48, 0x41, 0x84, 0x08, 0x88, 0x00, 0x3C, 0x40, 0x7F, 0x80, 0xBF, 0x44, 0x24, 0x90))
+
+    def brute(data, lo, hi):
+        for p in range(lo, hi):
+            if data[p] in (0x8B, 0x63) and p + 1 < len(data) and 0x40 <= data[p + 1] <= 0xBF:
+                end = S._is_export_read(data, S._EXPORT_READ_CANDIDATE.match(data, p))
+                if end is not None and end <= hi:
+                    return True
+        return False
+
+    for _ in range(300):
+        data = bytes(rng.choice(alphabet) for _ in range(rng.randrange(1, 300)))
+        index = S._ExportReadEvidence(data)
+        lo = 0
+        while lo < len(data):
+            hi = min(len(data), lo + rng.randrange(0, 40))
+            assert index(lo, hi) == brute(data, lo, hi), (data.hex(), lo, hi)
+            lo += rng.randrange(0, 30) if rng.random() < 0.8 else rng.randrange(30, 200)
+    assert S._ExportReadEvidence(b"")(0, 0) is False
+
+
+def test_zw_compare_decoder_edges():
+    assert S._zw_compare(b"\x5a\x77", 0) is None
+    assert S._zw_compare(b"\x3d\x5a\x77\x00", 1) is None  # cmp eax, imm32 truncated
+    assert S._zw_compare(b"\x81\x38\x5a\x77", 2) is None  # no room for the 66 prefix
+    assert S._zw_compare(bytes.fromhex("90 81 38 5a 77"), 3) is None
+
+
+# --------------------------------------------------------------------------- transfer sites
+
+
+def test_find_transfer_sites_x64():
+    far = PAD * 8
+    data = PAD + DIRECT_STUB_X64 + far + b"\x0f\x05" + PAD + b"\xcd\x2e" + b"\x0f\x34"
+    stubs = S.detect_stubs(data)
+    gadget, int2e = 32 + len(far), 32 + len(far) + 10
+    assert S.find_transfer_sites(data, "x64") == ([26, 29, gadget, int2e], False)
+    # The stub's own syscall and its trailing int 2Eh path lie inside its window.
+    assert S.find_transfer_sites(data, "x64", stubs=stubs) == ([gadget, int2e], False)
+    assert S.find_transfer_sites(data, "x64", stubs=stubs, limit=1) == ([gadget], True)
+    assert S.find_transfer_sites(data, "x64", stubs=stubs, limit=0) == ([], True)
+    assert S.find_transfer_sites(b"", "x64") == ([], False)
+
+
+def test_find_transfer_sites_x86_and_arguments():
+    data = b"\x90\x0f\x34\x90\xcd\x2e\x0f\x05"
+    assert S.find_transfer_sites(data, "i386") == ([1, 4], False)
+    assert S.find_transfer_sites(bytearray(data), "x86") == ([1, 4], False)
+    for bad in (-1, 1.5, None):
+        with pytest.raises(ValueError):
+            S.find_transfer_sites(data, "x64", limit=bad)
+    with pytest.raises(ValueError):
+        S.find_transfer_sites(data, "arm64")
+
+
+def test_find_transfer_sites_searches_in_windows(monkeypatch):
+    data = b"\x90" * 10 + b"\x0f\x05" + b"\x90" * 3 + b"\x0f\x05\x0f\x05"
+    expected = S.find_transfer_sites(data)
+    monkeypatch.setattr(S, "SEARCH_WINDOW", 3)
+    assert S.find_transfer_sites(data) == expected == ([10, 15, 17], False)
+
+
+def test_merge_windows():
+    assert S.merge_windows([(5, 10), (0, 3), (3, 4), (9, 12), (20, 20), (30, 25)]) == [(0, 4), (5, 12)]
+    assert S.merge_windows([]) == []
+
+
+def test_find_transfer_sites_matches_the_bytes_literally():
+    # Regression: 2E is "." in a regular expression, so "CD 2E" unescaped matched CD followed by any byte.
+    assert S.find_transfer_sites(b"\xcd\x4c\xcd\x2e\x0f\x34", "x64") == ([2], False)
+    assert S.find_transfer_sites(b"\xcd\x4c\x0f\x05\x0f\x34", "x86") == ([4], False)
