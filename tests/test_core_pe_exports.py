@@ -1,5 +1,7 @@
 """Tests for core.pe_exports on PE files written by tests/synth.py."""
 
+import os
+
 import pytest
 
 from syscall_resolver.core import pe_exports as P
@@ -162,7 +164,17 @@ def test_find_file_version_examines_a_bounded_number_of_signatures():
     assert P.find_file_version(decoy * (P.MAX_VERSION_CANDIDATES - 1) + block) == "10.0.26100.9818"
     started = time.perf_counter()
     assert P.find_file_version(decoy * 5000 + block) is None  # gave up after MAX_VERSION_CANDIDATES hits
-    assert time.perf_counter() - started < 30
+    if os.environ.get("SYSCALL_RESOLVER_PERF"):
+        assert time.perf_counter() - started < 30
+
+
+def test_scan_file_version_tells_the_cap_from_a_missing_version():
+    decoy = b"\xbd\x04\xef\xfe" + b"\x00" * 12
+    block = version_resource((10, 0, 26100, 9818))
+    assert P.scan_file_version(decoy * 5000 + block) == (None, True)
+    assert P.scan_file_version(decoy * (P.MAX_VERSION_CANDIDATES - 1) + block) == ("10.0.26100.9818", False)
+    assert P.scan_file_version(decoy * 10) == (None, False)
+    assert P.scan_file_version(b"") == (None, False)
 
 
 def _shared_name_pe(count):

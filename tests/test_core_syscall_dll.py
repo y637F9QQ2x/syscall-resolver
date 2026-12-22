@@ -3,6 +3,7 @@
 import pytest
 
 from syscall_resolver.core.errors import ParseError
+from syscall_resolver.core.pe_exports import MAX_VERSION_CANDIDATES
 from syscall_resolver.core.syscall_dll import analyze_syscall_dll, default_build_id, tables_to_database
 from synth import (Export, build_pe, ntdll_x64, wow64_stub, x64_stub_win10, x86_int2e_stub, x86_native_stub)
 
@@ -119,6 +120,43 @@ def test_skipped_exports():
                Export("NtDynamic", code=bytes.fromhex("4c 8b d1 8b 05 00 00 00 00 0f 05 c3"))]
     table = analyze_syscall_dll(build_pe(exports).data)
     assert table.ssns == {5: "NtGood"}
+
+
+def test_names_the_database_rejects_are_skipped_not_fatal():
+    # Regression: one export the SSN database refuses ("NtFoo@8", a decoding replacement character, a
+    # name over 256 characters) made add_table reject every SSN of the DLL.
+    long_name = "Nt" + "L" * 300
+    exports = [Export("NtGood", code=x64_stub_win10(5)), Export("NtFoo@8", code=x64_stub_win10(6)),
+               Export("Nt\ufffdX", code=x64_stub_win10(7)), Export(long_name, code=x64_stub_win10(8))]
+    table = analyze_syscall_dll(build_pe(exports, file_version=(10, 0, 26100, 3)).data)
+    assert table.ssns == {5: "NtGood"} and table.method == "stubs"
+    assert table.rejected_names == tuple(sorted(("NtFoo@8", "Nt\ufffdX", long_name)))
+    db = tables_to_database([table])
+    assert dict(db["10.0.26100.3-x64"]) == {5: "NtGood"}
+
+
+def test_rejected_sorted_zw_names_keep_their_ssn_slot():
+    hooked = b"\xe9\x00\x00\x00\x00" + b"\xcc" * 27
+    exports = []
+    for name in ("A", "B@4", "C"):
+        exports.append(Export("Nt" + name, code=hooked))
+        exports.append(Export("Zw" + name, alias_of="Nt" + name))
+    table = analyze_syscall_dll(build_pe(exports).data)
+    assert (table.method, table.ssns, table.rejected_names) == ("sorted-zw", {0: "NtA", 2: "NtC"}, ("NtB@4",))
+    only_bad = analyze_syscall_dll(build_pe([Export("NtFoo@8", code=x64_stub_win10(1))]).data)
+    assert (only_bad.method, only_bad.ssns, only_bad.rejected_names) == ("none", {}, ("NtFoo@8",))
+    assert len(tables_to_database([only_bad])) == 0
+
+
+def test_capped_version_scan_is_reported():
+    decoy = b"\xbd\x04\xef\xfe" + b"\x00" * 12  # VS_FIXEDFILEINFO signature without the VS_VERSION_INFO key
+    exports = [Export("NtA", code=x64_stub_win10(1)), Export("DllMain", code=decoy * (MAX_VERSION_CANDIDATES + 1))]
+    capped = analyze_syscall_dll(build_pe(exports).data)
+    assert (capped.file_version, capped.version_scan_capped) == (None, True)
+    plain = analyze_syscall_dll(build_pe(exports[:1]).data)
+    assert (plain.file_version, plain.version_scan_capped) == (None, False)
+    versioned = analyze_syscall_dll(ntdll_x64(NAMES).data)
+    assert (versioned.file_version, versioned.version_scan_capped) == ("10.0.26100.1", False)
 
 
 def test_mapped_image_and_build_id_override():

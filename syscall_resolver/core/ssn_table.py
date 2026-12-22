@@ -34,6 +34,7 @@ __all__ = [
     "SsnDatabase",
     "build_ssn_table",
     "canonical_name",
+    "is_valid_name",
     "load_default_database",
     "merge_tables",
 ]
@@ -50,6 +51,8 @@ _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,255}\Z")
 _BUILD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,95}\Z")
 _SSN_KEY_RE = re.compile(r"(?:0|[1-9][0-9]{0,4})\Z")
 _SOURCE_MAX = 512
+#: Marker ending a merged source list that had to be shortened to :data:`_SOURCE_MAX` characters.
+_SOURCE_MORE_RE = re.compile(r"\.\.\.\(at least ([0-9]{1,9}) more\)\Z")
 #: Most '{' / '[' bytes a database that :meth:`SsnDatabase.from_dict` accepts can hold: the root and
 #: 'builds' objects, two objects per build, and raw braces only inside the <= 512-character sources.
 MAX_JSON_CONTAINERS = 2 * MAX_BUILDS + 2 + MAX_BUILDS * _SOURCE_MAX
@@ -86,6 +89,36 @@ def _gunzip_capped(blob: bytes, limit: int) -> bytes:
         parts.append(chunk)
         data = inflater.unused_data
     return b"".join(parts)
+
+
+def is_valid_name(name: object) -> bool:
+    """Whether :meth:`SsnDatabase.add_table` accepts ``name`` as a system-call name."""
+    return isinstance(name, str) and _NAME_RE.match(name) is not None
+
+
+def _merge_sources(*parts: str) -> str:
+    """Deduplicated ``+``-joined sources of at most :data:`_SOURCE_MAX` characters.
+
+    When the list does not fit, whole entries are dropped from its end and a marker
+    ``...(at least N more)`` is appended (an earlier marker's count is carried over).
+    """
+    names: List[str] = []
+    omitted = 0
+    for token in "+".join(parts).split("+"):
+        more = _SOURCE_MORE_RE.match(token)
+        if more:
+            omitted += int(more.group(1))
+        elif token and token not in names:
+            names.append(token)
+    joined = "+".join(names)
+    if not omitted and len(joined) <= _SOURCE_MAX:
+        return joined
+    kept = list(names)
+    while True:
+        text = "+".join(kept + [f"...(at least {omitted + len(names) - len(kept)} more)"])
+        if len(text) <= _SOURCE_MAX or not kept:
+            return text[:_SOURCE_MAX]
+        kept.pop()
 
 
 def canonical_name(name: str) -> str:
@@ -213,8 +246,7 @@ class SsnDatabase(MappingABC):
             if ssn not in existing or on_conflict == "override":
                 existing[ssn] = name
         self._tables[build_id] = dict(sorted(existing.items()))
-        sources = [s for s in (info.source + "+" + source).split("+") if s]
-        merged_source = "+".join(sorted(set(sources), key=sources.index))[:_SOURCE_MAX]
+        merged_source = _merge_sources(info.source, source)
         self._info[build_id] = BuildInfo(arch, merged_source)
 
     def copy(self) -> "SsnDatabase":

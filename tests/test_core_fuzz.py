@@ -147,7 +147,8 @@ def test_fuzz_pe_parser_and_dll_analysis():
             table = D.analyze_syscall_dll(mutated, mapped=is_mapped)
             assert all(0 <= ssn <= 0xFFFF for ssn in table.ssns)
         except ParseError:
-            pass
+            continue
+        D.tables_to_database([table])  # every analysis result is accepted by the database (never raises)
 
 
 def test_fuzz_ssn_database_loader():

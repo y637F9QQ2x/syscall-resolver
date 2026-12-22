@@ -464,6 +464,22 @@ def test_description_mentions_mismatches_and_conflicts():
     assert clean == "ntdll.dll 10.0.26100.1: 2 SSNs as build 10.0.26100.1-x64 (x64 numbering, method stubs)"
 
 
+def test_description_and_log_report_skipped_names_and_capped_version_scan():
+    decoy = b"\xbd\x04\xef\xfe" + b"\x00" * 12
+    exports = [Export("NtGood", code=x64_stub_win10(5)), Export("NtFoo@8", code=x64_stub_win10(6)),
+               Export("DllMain", code=decoy * (plugin.MAX_VERSION_CANDIDATES + 1))]
+    table = plugin.analyze_syscall_dll(build_pe(exports).data)
+    text = plugin._describe_table(table)
+    assert "(version scan capped)" in text and "(no version resource)" not in text
+    assert "1 export names skipped" in text and "'NtFoo@8'" in text
+    assert "version resource scan capped after 4096 signature hits" in text
+    plugin.add_dll_table(table)
+    warnings = [message for level, message, _logger in bn.LOG if level == "warn"]
+    assert any("1 export names skipped" in m for m in warnings)
+    assert any("version resource scan capped" in m for m in warnings)
+    assert dict(plugin.session_database()[table.build_id]) == {5: "NtGood"}
+
+
 def test_session_snapshots_are_thread_safe():
     import threading
 

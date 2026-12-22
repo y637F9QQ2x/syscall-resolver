@@ -27,6 +27,7 @@ __all__ = [
     "PEImage",
     "PESection",
     "find_file_version",
+    "scan_file_version",
     "parse_export_directory",
     "parse_pe_exports",
     "parse_pe_image",
@@ -283,8 +284,14 @@ def find_file_version(data: BytesLike, image: Optional[PEImage] = None) -> Optio
     The resource directory is not walked; the ``VS_VERSION_INFO`` block is
     located by its signature inside the resource data (or the whole file if
     the resource directory cannot be mapped).  At most
-    :data:`MAX_VERSION_CANDIDATES` signature hits are examined.
+    :data:`MAX_VERSION_CANDIDATES` signature hits are examined; use
+    :func:`scan_file_version` to tell that cap apart from a missing resource.
     """
+    return scan_file_version(data, image)[0]
+
+
+def scan_file_version(data: BytesLike, image: Optional[PEImage] = None) -> Tuple[Optional[str], bool]:
+    """``(version, capped)``: :func:`find_file_version` plus whether the signature cap stopped the scan."""
     buf = as_bytes(data, limit=MAX_PE_BYTES, what="PE input")
     lo, hi = 0, min(len(buf), MAX_VERSION_SCAN)
     if image is not None and len(image.data_directories) > _DIR_RESOURCE:
@@ -297,12 +304,12 @@ def find_file_version(data: BytesLike, image: Optional[PEImage] = None) -> Optio
     while pos >= 0:
         hits += 1
         if hits > MAX_VERSION_CANDIDATES:
-            return None
+            return None, True
         key_at = buf.rfind(_VS_VERSION_INFO_KEY, max(lo, pos - 48), pos)
         if key_at >= 0 and pos + 52 <= len(buf):
             fields = [int.from_bytes(buf[pos + 4 * k:pos + 4 * k + 4], "little") for k in range(4)]
             if fields[1] == 0x00010000:
                 ms, ls = fields[2], fields[3]
-                return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+                return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}", False
         pos = buf.find(_VS_FIXEDFILEINFO_SIGNATURE, pos + 1, hi)
-    return None
+    return None, False

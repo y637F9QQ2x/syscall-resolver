@@ -22,10 +22,10 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 from .errors import ParseError
-from .pe_exports import (MACHINE_AMD64, MACHINE_I386, MAX_PE_BYTES, find_file_version, parse_export_directory,
-                         parse_pe_image)
+from .pe_exports import (MACHINE_AMD64, MACHINE_I386, MAX_PE_BYTES, parse_export_directory, parse_pe_image,
+                         scan_file_version)
 from .reader import BytesLike, as_bytes
-from .ssn_table import SsnDatabase, build_ssn_table, canonical_name
+from .ssn_table import SsnDatabase, build_ssn_table, canonical_name, is_valid_name
 from .stubs import KIND_DIRECT, KIND_INT2E, KIND_SYSENTER, KIND_WOW64, MAX_STUB_SPAN, match_stub_at
 
 __all__ = ["SyscallDllTable", "analyze_syscall_dll", "default_build_id", "tables_to_database"]
@@ -44,6 +44,11 @@ class SyscallDllTable:
     (``sysenter``/``int 2Eh`` stubs).  ``mismatches`` lists ``(name, sorted_ssn,
     stub_ssn)`` where the two sources disagree; ``conflicts`` lists
     ``(ssn, kept_name, dropped_name)`` when two exports decode to one SSN.
+    ``rejected_names`` lists the (canonical) export names left out of ``ssns``
+    because :class:`.ssn_table.SsnDatabase` does not accept them as system-call
+    names; ``version_scan_capped`` is true when the version-resource scan gave up
+    after :data:`.pe_exports.MAX_VERSION_CANDIDATES` signature hits, so a
+    ``file_version`` of ``None`` does not prove that the DLL has no version.
     """
 
     build_id: str
@@ -58,6 +63,8 @@ class SyscallDllTable:
     filled_from_sorted: Tuple[str, ...] = ()
     mismatches: Tuple[Tuple[str, int, int], ...] = ()
     conflicts: Tuple[Tuple[int, str, str], ...] = ()
+    rejected_names: Tuple[str, ...] = ()
+    version_scan_capped: bool = False
 
 
 def default_build_id(file_version: Optional[str], arch: str, dll_name: Optional[str], timestamp: int) -> str:
@@ -146,7 +153,16 @@ def analyze_syscall_dll(data: BytesLike, *, mapped: bool = False, build_id: Opti
         table = dict(from_sorted)
         method = "sorted-zw" if table else "none"
 
-    file_version = find_file_version(buf, image)
+    # A name the SSN database refuses would make it reject the whole table: leave such names out.
+    rejected = tuple(sorted({name for name in table.values() if not is_valid_name(name)}))
+    if rejected:
+        table = {ssn: name for ssn, name in table.items() if is_valid_name(name)}
+        filled = [name for name in filled if is_valid_name(name)]
+        if method == "stubs+sorted-zw" and not filled:
+            method = "stubs"
+        if not table:
+            method = "none"
+    file_version, version_capped = scan_file_version(buf, image)
     return SyscallDllTable(
         build_id=build_id or default_build_id(file_version, arch, directory.dll_name, image.timestamp),
         arch=arch,
@@ -160,6 +176,8 @@ def analyze_syscall_dll(data: BytesLike, *, mapped: bool = False, build_id: Opti
         filled_from_sorted=tuple(filled),
         mismatches=mismatches,
         conflicts=tuple(conflicts),
+        rejected_names=rejected,
+        version_scan_capped=version_capped,
     )
 
 

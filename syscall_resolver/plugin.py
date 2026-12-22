@@ -14,6 +14,7 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.errors import ParseError
+from .core.pe_exports import MAX_VERSION_CANDIDATES
 from .core.report import database_markdown, results_markdown, results_plaintext
 from .core.scanner import ResolvedSyscall, scan_syscalls, select_builds
 from .core.ssn_table import MAX_DB_BYTES, SsnDatabase
@@ -246,19 +247,36 @@ def current_database(options: Optional[Options] = None) -> SsnDatabase:
     return db
 
 
+def _table_warnings(table: SyscallDllTable) -> List[str]:
+    """What :func:`analyze_syscall_dll` had to leave out of ``table`` (empty when nothing was lost)."""
+    warnings = []
+    if table.rejected_names:
+        warnings.append(f"{len(table.rejected_names)} export names skipped (not valid system-call names, "
+                        f"e.g. {table.rejected_names[0][:64]!r})")
+    if table.version_scan_capped:
+        warnings.append(f"version resource scan capped after {MAX_VERSION_CANDIDATES} signature hits; "
+                        "the build id is not derived from a file version")
+    return warnings
+
+
 def add_dll_table(table: SyscallDllTable) -> None:
+    for warning in _table_warnings(table):
+        adapter.log("warn", f"{table.dll_name or 'DLL'}: {warning}")
     if not table.ssns:
         raise ValueError("no system-call stubs or Zw* exports were found")
     _add_session_table(table.build_id, table.ssns, arch=table.arch, source=(table.dll_name or "").lower())
 
 
 def _describe_table(table: SyscallDllTable) -> str:
-    text = (f"{table.dll_name or 'DLL'} {table.file_version or '(no version resource)'}: {len(table.ssns)} SSNs "
+    version = table.file_version or ("(version scan capped)" if table.version_scan_capped else "(no version resource)")
+    text = (f"{table.dll_name or 'DLL'} {version}: {len(table.ssns)} SSNs "
             f"as build {table.build_id} ({table.arch} numbering, method {table.method})")
     if table.mismatches:
         text += f"; {len(table.mismatches)} stub/sorted-Zw mismatches"
     if table.conflicts:
         text += f"; {len(table.conflicts)} duplicate-SSN conflicts"
+    for warning in _table_warnings(table):
+        text += f"; {warning}"
     return text
 
 
