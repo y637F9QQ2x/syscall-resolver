@@ -493,13 +493,21 @@ def apply_results(bv, results: Sequence[ResolvedSyscall], *, comments: bool = Tr
     return summary
 
 
-def code_instruction_starts(bv, addresses: Iterable[int]) -> List[int]:
+def code_instruction_starts(bv, addresses: Iterable[int], *, should_cancel: Optional[Callable[[], bool]] = None,
+                            progress: Optional[Callable[[int], None]] = None) -> List[int]:
     """The ``addresses`` at which a function of ``bv`` has an instruction start (in the given order).
 
-    Raw byte matches inside other instructions, in data or outside any function are dropped.
+    Raw byte matches inside other instructions, in data or outside any function are dropped.  Every
+    :data:`APPLY_BATCH` addresses ``progress(done)`` is called and ``should_cancel()`` is polled; when it
+    returns true the check stops and returns what it kept so far.
     """
     kept = []
-    for address in addresses:
+    for index, address in enumerate(addresses):
+        if index and index % APPLY_BATCH == 0:
+            if progress is not None:
+                progress(index)
+            if should_cancel is not None and should_cancel():
+                break
         for func in bv.get_functions_containing(address) or []:
             getter = getattr(func, "get_instruction_containing_address", None)
             if callable(getter) and getter(address) == address:

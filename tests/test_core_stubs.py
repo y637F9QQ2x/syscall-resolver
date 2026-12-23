@@ -2,11 +2,14 @@
 
 import os
 import random
+import types
 
 import pytest
 
 from syscall_resolver.core import stubs as S
 from syscall_resolver.core.errors import ParseError
+from syscall_resolver.core.scanner import scan_syscalls
+from syscall_resolver.core.ssn_table import SsnDatabase
 from synth import (BYTE_COMPARE_RESOLVER, ORDINARY_CODE_NOT_A_STUB, jmp_stub, u32, wow64_fs_stub, wow64_stub,
                    x64_stub_win10, x64_stub_win7, x86_int2e_stub, x86_native_stub)
 
@@ -872,6 +875,56 @@ def test_sorted_zw_lookalikes(code):
     assert [s for s in S.detect_stubs(code) if s.kind == "hells_gate"] == []
 
 
+@pytest.mark.parametrize("reads", [
+    "8b 44 24 3c",  # mov eax, [rsp+3Ch] (a stack slot, through a SIB byte)
+    "8b 45 3c",  # mov eax, [rbp+3Ch]
+    "8b 84 24 88 00 00 00",  # mov eax, [rsp+88h]
+    "48 63 44 24 3c 8b 84 24 88 00 00 00",  # both from stack slots
+])
+def test_stack_slot_loads_are_not_export_directory_reads(reads):
+    code = bytes.fromhex(reads) + bytes.fromhex("66 3d 5a 77 c3")
+    assert [s for s in S.detect_stubs(code) if s.kind == "hells_gate"] == []
+
+
+@pytest.mark.parametrize("reads", [
+    "41 8b 44 24 3c",  # mov eax, [r12+3Ch]: REX.B turns the RSP encoding into R12
+    "41 8b 45 3c",  # mov eax, [r13+3Ch]
+])
+def test_r12_and_r13_based_loads_still_count(reads):
+    assert only(S.detect_stubs(bytes.fromhex(reads) + bytes.fromhex("66 3d 5a 77 c3"))).kind == "hells_gate"
+
+
+@pytest.mark.parametrize("reads", [
+    "8b 43 3c",  # a lone [rbx+3Ch] load, as of a structure field
+    "8b 43 3c 8b 8a 88 00 00 00",  # [rbx+3Ch], then [rdx+88h]: no register in common
+    "8b 84 08 88 00 00 00 48 63 41 3c",  # the [reg+88h] load before the [reg+3Ch] one
+])
+def test_uncorrelated_export_reads_score_lower_and_claim_less(reads):
+    stub = only(S.detect_stubs(bytes.fromhex(reads) + bytes.fromhex("66 3d 5a 77 c3")))
+    assert (stub.kind, stub.score) == ("hells_gate", 0.6)
+    assert "reads the export directory" not in stub.detail
+    assert stub.detail.endswith("loads [reg+3Ch] or [reg+88h] (possibly the PE header)")
+
+
+@pytest.mark.parametrize("reads", [
+    "48 63 41 3c 8b 84 08 88 00 00 00",  # movsxd rax, [rcx+3Ch]; mov eax, [rax+rcx+88h]
+    "8b 43 3c 48 03 c3 8b 80 88 00 00 00",  # mov eax, [rbx+3Ch]; add rax, rbx; mov eax, [rax+88h]
+    "8b 43 3c 48 01 c3 8b 8b 88 00 00 00",  # mov eax, [rbx+3Ch]; add rbx, rax; mov ecx, [rbx+88h]
+    "4d 63 48 3c 47 8b 94 08 88 00 00 00",  # movsxd r9, [r8+3Ch]; mov r10d, [r8+r9+88h]
+])
+def test_chained_export_reads_score_as_before(reads):
+    stub = only(S.detect_stubs(bytes.fromhex(reads) + bytes.fromhex("66 3d 5a 77 c3")))
+    assert (stub.kind, stub.score) == ("hells_gate", 0.75)
+    assert stub.detail.endswith("reads the export directory ([reg+3Ch] / [reg+88h])")
+
+
+def test_export_read_decoder_registers():
+    assert S._export_read(bytes.fromhex("48 63 41 3c"), 1) == (1, 4, 0x3C, 0, 1, None)
+    assert S._export_read(bytes.fromhex("47 8b 94 08 88 00 00 00"), 1) == (1, 8, 0x88, 10, 8, 9)
+    assert S._export_read(bytes.fromhex("42 8b 44 24 3c"), 1) is None  # [rsp+r12+3Ch]: still an RSP base
+    assert S._export_read(bytes.fromhex("8b 44 20 3c"), 0) == (0, 4, 0x3C, 0, 0, None)  # SIB without index
+
+
 def test_sorted_zw_compare_inside_a_stub_or_near_a_resolver_is_not_reported_twice():
     resolver = bytes.fromhex("81 38 4c 8b d1 b8 75 10") + SSN_EXTRACT
     both = resolver + ZW_EXPORT_READS + bytes.fromhex("66 81 3a 5a 77")
@@ -938,6 +991,19 @@ def test_find_transfer_sites_x64():
     assert S.find_transfer_sites(data, "x64", stubs=stubs, limit=1) == ([gadget], True)
     assert S.find_transfer_sites(data, "x64", stubs=stubs, limit=0) == ([], True)
     assert S.find_transfer_sites(b"", "x64") == ([], False)
+
+
+def test_a_resolver_finding_explains_no_transfer_site():
+    # Regression: a hells_gate finding holds no syscall, so a syscall right after it is still unexplained.
+    data = ZW_EXPORT_READS + bytes.fromhex("66 3d 5a 77 90 0f 05 c3 cd 2e")
+    stubs = S.detect_stubs(data)
+    assert [s.kind for s in stubs] == ["hells_gate"]
+    syscall = len(ZW_EXPORT_READS) + 5
+    assert S.find_transfer_sites(data, "x64", stubs=stubs) == ([syscall, syscall + 3], False)
+    resolved = scan_syscalls(data, "x64", SsnDatabase())
+    assert S.find_transfer_sites(data, "x64", stubs=resolved) == ([syscall, syscall + 3], False)
+    # objects without a kind still explain the window after their offset
+    assert S.find_transfer_sites(data, "x64", stubs=[types.SimpleNamespace(offset=0)]) == ([], False)
 
 
 def test_find_transfer_sites_x86_and_arguments():

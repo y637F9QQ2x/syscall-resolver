@@ -842,7 +842,55 @@ def test_unexplained_site_list_is_capped(monkeypatch):
                for text in logs("warn"))
     monkeypatch.setattr(plugin, "MAX_TRANSFER_SITES_PER_REGION", 0)
     plugin.scan_view(bv)
-    assert any(line.endswith("(gadgets, helpers or unrecognised stub shapes): at least 0") for line in report_lines())
+    assert any(line.endswith("(gadgets, helpers or unrecognised stub shapes): 0 found at instruction starts; the "
+                             "search stopped early in 1 region(s), so more may exist") for line in report_lines())
+    assert not any("at least 0" in line for line in report_lines())
+
+
+def test_unexplained_sites_are_capped_over_the_whole_scan(monkeypatch):
+    code = bytearray(b"\xcc" * 0x400)
+    for k in range(4):
+        code[0x100 * k:0x100 * k + 3] = b"\x0f\x05\xc3"
+    bv = bn.BinaryView(bytes(code), start=BASE)
+    bv.add_fake_function(BASE, BASE + 0x400)
+    monkeypatch.setattr(plugin.adapter, "iter_regions",
+                        functools.partial(plugin.adapter.iter_regions, chunk_size=0x100, overlap=0x40))
+    checked = []
+    real = plugin.adapter.code_instruction_starts
+    monkeypatch.setattr(plugin.adapter, "code_instruction_starts",
+                        lambda view, addresses, **kw: checked.append(list(addresses)) or real(view, addresses, **kw))
+    monkeypatch.setattr(plugin, "MAX_TRANSFER_SITES_TOTAL", 2)
+    task = plugin.scan_view(bv)
+    assert checked == [[BASE, BASE + 0x100]] and task.unattributed_sites == [BASE, BASE + 0x100]
+    assert any("no finding explains" in line and ": at least 2 at " in line for line in report_lines())
+    assert any("byte matches that no finding explains in a region (or 2 in the whole scan) in 2 region(s)" in text
+               for text in logs("warn"))
+
+
+def test_cancelling_while_unexplained_sites_are_checked(monkeypatch):
+    code = bytearray(b"\xcc" * 0x400)
+    for k in range(4):
+        code[0x100 * k:0x100 * k + 3] = b"\x0f\x05\xc3"
+    bv = bn.BinaryView(bytes(code), start=BASE)
+    bv.add_fake_function(BASE, BASE + 0x400)
+    monkeypatch.setattr(plugin.adapter, "APPLY_BATCH", 2)
+    task = plugin.ScanTask(bv, [(BASE, BASE + 0x400)], "x64", "t")
+    seen = []
+
+    def check(view, addresses, *, should_cancel, progress):
+        seen.append(task.progress)
+        progress(2)
+        seen.append(task.progress)
+        task.cancel()
+        assert should_cancel()
+        return []
+
+    monkeypatch.setattr(plugin.adapter, "code_instruction_starts", check)
+    task.run()
+    assert seen == ["Syscall Resolver: checking 4 syscall / int 2Eh sites",
+                    "Syscall Resolver: checking syscall / int 2Eh sites 2/4"]
+    assert not task.completed and task.summary is None and bv.comments == {}
+    assert "scan cancelled; nothing was annotated" in logs("warn")
 
 
 def test_unexplained_sites_on_x86_and_across_chunks(monkeypatch):

@@ -48,6 +48,8 @@ MAX_FINDINGS = 250_000
 _REPORTED_PROBLEMS = 5
 #: Raw syscall/sysenter/int 2Eh byte matches examined per scanned region (see find_transfer_sites).
 MAX_TRANSFER_SITES_PER_REGION = 10_000
+#: Unexplained transfer sites kept per scan over all regions (each one costs Binary Ninja calls to check).
+MAX_TRANSFER_SITES_TOTAL = 10_000
 #: Addresses listed in a report's line about syscall instructions that no finding explains.
 _REPORTED_SITES = 10
 #: Report line of a scan that had no SSN table to name its findings with (none is bundled).
@@ -412,7 +414,7 @@ class ScanTask(bn.BackgroundTaskThread):
         findings: List[ResolvedSyscall] = []
         incomplete: List[str] = []
         raw_sites: List[int] = []
-        sites_capped = False
+        capped_regions = 0  # regions whose search for unexplained transfer sites stopped early
         truncated = False
         for region in adapter.iter_regions(self.bv, self.ranges):
             if self._stop_if_cancelled():
@@ -426,8 +428,12 @@ class ScanTask(bn.BackgroundTaskThread):
             findings += [r for r in found if region.owns(r.address)]
             sites, capped = find_transfer_sites(region.data, self.arch, stubs=found,
                                                 limit=MAX_TRANSFER_SITES_PER_REGION)
-            sites_capped = sites_capped or capped
-            raw_sites += [region.start + offset for offset in sites if region.owns(region.start + offset)]
+            owned = [region.start + offset for offset in sites if region.owns(region.start + offset)]
+            room = max(0, MAX_TRANSFER_SITES_TOTAL - len(raw_sites))
+            if len(owned) > room:
+                owned, capped = owned[:room], True
+            capped_regions += capped
+            raw_sites += owned
             done += len(region.data)
             if self._stop_if_cancelled():  # before the next region is read
                 return
@@ -440,7 +446,16 @@ class ScanTask(bn.BackgroundTaskThread):
         merged = adapter.dedupe_by_address(findings)
         self.results = [r for r in merged if r.confidence >= options.min_confidence]
         hidden = len(merged) - len(self.results)
-        self.unattributed_sites = adapter.code_instruction_starts(self.bv, raw_sites)
+        self.progress = f"{MENU}: checking {len(raw_sites)} {_transfer_names(self.arch)} sites"
+
+        def site_progress(index: int) -> None:
+            self.progress = f"{MENU}: checking {_transfer_names(self.arch)} sites {index}/{len(raw_sites)}"
+
+        self.unattributed_sites = adapter.code_instruction_starts(self.bv, raw_sites,
+                                                                  should_cancel=lambda: self.cancelled,
+                                                                  progress=site_progress)
+        if self._stop_if_cancelled():
+            return
         self.progress = f"{MENU}: annotating {len(self.results)} findings"
         annotated = [0]
 
@@ -466,14 +481,16 @@ class ScanTask(bn.BackgroundTaskThread):
             notes.append(f"Hidden below the minimum confidence {options.min_confidence:.2f}: {hidden} finding(s)")
         missing = _missing_numberings(merged, db, build)
         notes += missing
-        sites_note = _sites_note(self.unattributed_sites, sites_capped, self.arch)
+        sites_note = _sites_note(self.unattributed_sites, capped_regions, self.arch)
         if sites_note:
             notes.append(sites_note)
         for note in notes:
             adapter.log("info", note)
-        if sites_capped:
+        if capped_regions:
             adapter.log("warn", f"the search for {_transfer_names(self.arch)} instructions stopped after "
-                                f"{MAX_TRANSFER_SITES_PER_REGION} byte matches in a region; the count is a lower bound")
+                                f"{MAX_TRANSFER_SITES_PER_REGION} byte matches that no finding explains in a region "
+                                f"(or {MAX_TRANSFER_SITES_TOTAL} in the whole scan) in {capped_regions} region(s); "
+                                "the count is a lower bound")
         if not len(db):
             adapter.log("info", NO_TABLES_NOTE)
         if options.show_report:
@@ -501,15 +518,22 @@ def _transfer_names(arch: str) -> str:
     return "syscall / int 2Eh" if arch == "x64" else "sysenter / int 2Eh"
 
 
-def _sites_note(sites: Sequence[int], capped: bool, arch: str) -> Optional[str]:
-    """Report line about instructions that enter the kernel but belong to no finding (``None`` when none)."""
-    if not sites and not capped:
+def _sites_note(sites: Sequence[int], capped_regions: int, arch: str) -> Optional[str]:
+    """Report line about instructions that enter the kernel but belong to no finding (``None`` when none).
+
+    ``capped_regions`` counts the regions whose search stopped early.
+    """
+    if not sites and not capped_regions:
         return None
-    count = f"at least {len(sites)}" if capped else str(len(sites))
+    head = (f"{_transfer_names(arch)} instructions that no finding explains (gadgets, helpers or unrecognised "
+            "stub shapes): ")
+    if not sites:
+        return (head + f"0 found at instruction starts; the search stopped early in {capped_regions} region(s), "
+                "so more may exist")
+    count = f"at least {len(sites)}" if capped_regions else str(len(sites))
     listed = ", ".join(f"{address:#x}" for address in sites[:_REPORTED_SITES])
     more = f" (first {_REPORTED_SITES} listed)" if len(sites) > _REPORTED_SITES else ""
-    return (f"{_transfer_names(arch)} instructions that no finding explains (gadgets, helpers or unrecognised "
-            f"stub shapes): {count}" + (f" at {listed}{more}" if listed else ""))
+    return head + f"{count} at {listed}{more}"
 
 
 def _missing_numberings(results: Sequence[ResolvedSyscall], db: SsnDatabase, build: str) -> List[str]:

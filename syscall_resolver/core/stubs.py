@@ -893,26 +893,70 @@ def _zw_compare(data: bytes, p: int) -> Optional[int]:
     return None
 
 
-def _is_export_read(data: bytes, m: "re.Match[bytes]") -> Optional[int]:
-    """End of the ``[reg+3Ch]`` (``e_lfanew``) or ``[reg+88h]`` (x64 export directory RVA) load at ``m``."""
-    decoded = _modrm(data, m.start() + 1)
+#: Register numbers of RSP and RBP: a ``[rsp+disp]`` / ``[rbp+disp]`` operand is a stack slot, not a module base.
+_STACK_BASES = (4, 5)
+
+#: ``(start, end, displacement, destination, base, index)`` of a :func:`_export_read` load; registers are
+#: numbered 0-15 with the REX bits applied, ``index`` is ``None`` without one.
+_ExportRead = Tuple[int, int, int, int, int, Optional[int]]
+
+
+def _export_read(data: bytes, start: int) -> Optional[_ExportRead]:
+    """The ``[reg+3Ch]`` (``e_lfanew``) or ``[reg+88h]`` (x64 export directory RVA) load whose opcode is at
+    ``start``, or ``None``.  Loads based on RSP or RBP (stack slots) are not export-directory reads.
+
+    A byte 40h-4Fh in front of the opcode is read as its REX prefix; it may also be the last byte of the
+    previous instruction, which can only turn RSP/RBP into R12/R13 or the reverse.
+    """
+    decoded = _modrm(data, start + 1)
     if decoded is None:
         return None
-    length, mod, _reg, _rm, disp = decoded
-    if (mod == 1 and disp == 0x3C) or (mod == 2 and disp == 0x88):
-        return m.start() + 1 + length
-    return None
+    length, mod, reg, rm, disp = decoded
+    if not ((mod == 1 and disp == 0x3C) or (mod == 2 and disp == 0x88)):
+        return None
+    rex = data[start - 1] if start >= 1 and 0x40 <= data[start - 1] <= 0x4F else 0
+    index: Optional[int] = None
+    if rm == 4:  # SIB
+        sib = data[start + 2]
+        base = sib & 7
+        if (sib >> 3) & 7 != 4 or rex & 2:
+            index = ((sib >> 3) & 7) | (8 if rex & 2 else 0)
+    else:
+        base = rm
+    if not rex & 1 and base in _STACK_BASES:
+        return None
+    return (start, start + 1 + length, disp, reg | (8 if rex & 4 else 0), base | (8 if rex & 1 else 0), index)
+
+
+def _is_export_read(data: bytes, m: "re.Match[bytes]") -> Optional[int]:
+    """End of the :func:`_export_read` load at ``m``."""
+    read = _export_read(data, m.start())
+    return None if read is None else read[1]
+
+
+def _chained_export_reads(reads: Iterable[_ExportRead]) -> bool:
+    """Whether a ``[X+3Ch]`` load is followed by a ``[Y+88h]`` load whose base or index register is the
+    first load's destination (``e_lfanew``) or base (the module), as in ``movsxd rax, [rcx+3Ch]`` followed
+    by ``mov eax, [rax+rcx+88h]``: the walk from the DOS header to the export directory."""
+    related: Set[int] = set()
+    for _start, _end, disp, dest, base, index in reads:
+        if disp == 0x3C:
+            related.update((dest, base))
+        elif base in related or index in related:
+            return True
+    return False
 
 
 class _ExportReadEvidence:
     """Whether ``[lo, hi)`` holds a whole :func:`_is_export_read` load, for windows whose ``lo`` never
-    decreases; every candidate byte is decoded once (as :class:`_ExtractionEvidence`)."""
+    decreases; every candidate byte is decoded once (as :class:`_ExtractionEvidence`).
+    :meth:`chained` then tells whether that window holds a :func:`_chained_export_reads` pair."""
 
     def __init__(self, data: bytes) -> None:
         self._data = data
         self._matches: Optional[Iterator["re.Match[bytes]"]] = None
         self._next = 0
-        self._hits: Deque[Tuple[int, int]] = deque()
+        self._hits: Deque[_ExportRead] = deque()
 
     def __call__(self, lo: int, hi: int) -> bool:
         while self._hits and self._hits[0][0] < lo:
@@ -927,10 +971,14 @@ class _ExportReadEvidence:
                 self._next = len(self._data) + 1
                 break
             self._next = m.start() + 1
-            end = _is_export_read(self._data, m)
-            if end is not None:
-                self._hits.append((m.start(), end))
-        return any(start < hi and end <= hi for start, end in self._hits)
+            read = _export_read(self._data, m.start())
+            if read is not None:
+                self._hits.append(read)
+        return any(hit[0] < hi and hit[1] <= hi for hit in self._hits)
+
+    def chained(self, hi: int) -> bool:
+        """After ``self(lo, hi)``: whether ``[lo, hi)`` holds a :func:`_chained_export_reads` pair."""
+        return _chained_export_reads(hit for hit in self._hits if hit[1] <= hi)
 
 
 def _find_hells_gate(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]:
@@ -974,9 +1022,12 @@ def _find_hells_gate(data: bytes, stubs: List[SyscallStub]) -> List[SyscallStub]
         if sorted_zw:
             if not export_evidence(lo, hi):
                 continue
+            if export_evidence.chained(hi):
+                score, reads = 0.75, "reads the export directory ([reg+3Ch] / [reg+88h])"
+            else:  # one load alone may as well be a structure field
+                score, reads = 0.6, "loads [reg+3Ch] or [reg+88h] (possibly the PE header)"
             found.append(SyscallStub(start, SSN_UNKNOWN, KIND_HELLS_GATE, data[start:min(end, start + MAX_STUB_SPAN)],
-                                     0.75, f"sorted-Zw SSN resolver: {how}; reads the export directory "
-                                           "([reg+3Ch] / [reg+88h])"))
+                                     score, f"sorted-Zw SSN resolver: {how}; {reads}"))
             last_reported = start
             if len(found) > MAX_STUBS:
                 raise ParseError(f"more than {MAX_STUBS} resolver sites; refusing to continue")
@@ -1143,7 +1194,8 @@ def find_transfer_sites(data: BytesLike, arch: str = "x64", *, stubs: Iterable[S
 
     ``stubs`` may hold :class:`SyscallStub` objects or anything else with an ``offset`` relative to
     ``data`` (such as resolved findings).  A sequence is explained when it starts within :data:`MAX_STUB_SPAN` bytes after a stub's offset (this
-    covers the stub itself, ntdll's trailing ``int 2Eh`` path and the ``syscall`` of a hooked slot).  The
+    covers the stub itself, ntdll's trailing ``int 2Eh`` path and the ``syscall`` of a hooked slot).
+    ``hells_gate`` resolver findings contain no transfer instruction, so they explain nothing.  The
     offsets are raw byte matches, not decoded instructions: callers that can disassemble should keep only
     those at instruction starts.
     """
@@ -1151,7 +1203,8 @@ def find_transfer_sites(data: BytesLike, arch: str = "x64", *, stubs: Iterable[S
         raise ValueError("limit must be a non-negative integer")
     buf = as_bytes(data, limit=MAX_SCAN_BYTES)
     pattern = _TRANSFER_SITE_RE[normalize_arch(arch)]
-    windows = merge_windows((s.offset, s.offset + MAX_STUB_SPAN) for s in stubs)
+    windows = merge_windows((s.offset, s.offset + MAX_STUB_SPAN) for s in stubs
+                            if getattr(s, "kind", None) != KIND_HELLS_GATE)
     starts = [a for a, _b in windows]
     sites: List[int] = []
     for m in _windowed_finditer(pattern, buf, 0, len(buf), 2):

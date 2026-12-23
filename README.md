@@ -23,7 +23,7 @@ packages.
 | `indirect` | x64 | the same SSN load followed by `jmp rel32`, `jmp qword ptr [rip+X]`, `jmp qword ptr [reg]` / `[reg+X]`, `jmp reg`, `mov reg, imm64; jmp reg`, or a `jmp rel8` that lands on a `syscall; ret` gadget. When the target can be computed from the scanned bytes it is checked for a `syscall; ret` gadget | immediate |
 | `hooked` | x64 | a slot in an array of ntdll-style stubs whose start was overwritten by `jmp rel32`, `jmp [rip+X]`, `mov rax/r11, imm64; jmp`, `push imm32; ret` or a jump after `mov r10, rcx` / `mov eax, SSN`, while the original `syscall` is still in the slot | inferred from clean neighbouring stubs (the Halo's Gate idea); the stride is learned from the array |
 | `dynamic` | x64 | `mov r10, rcx` + `syscall` where EAX is not an immediate (Hell's Gate `HellDescent`, SysWhispers2-style stubs), and `mov r10, rcx; jmp reg` right after the four argument registers are restored from the home space (`mov rcx, [rsp+8]` ... `mov r9, [rsp+20h]`, the SysWhispers3 "jumper" shape) | not known statically |
-| `hells_gate` | x64 | the `4C 8B D1 B8` stub signature as the immediate of a `cmp`/`mov`/`push`, or as four byte compares, next to reads of a stub's SSN bytes (`[reg+4]`, `[reg+5]`, `cmp byte [reg+6/7], 0`); hook checks (`cmp byte [..], 0E9h`) or 0x20-stride arithmetic raise the score. The kind also covers sorted-Zw resolvers (SysWhispers2/3, FreshyCalls): a compare of an export name with the word `'Zw'` (`cmp word ptr [..], 775Ah`, `cmp ax, 775Ah` or `cmp eax, 775Ah`) with an export-directory read (`[reg+3Ch]` or `[reg+88h]`) up to 64 bytes before or 160 bytes after it; their comment says "sorted-Zw SSN resolver" | not known statically |
+| `hells_gate` | x64 | the `4C 8B D1 B8` stub signature as the immediate of a `cmp`/`mov`/`push`, or as four byte compares, next to reads of a stub's SSN bytes (`[reg+4]`, `[reg+5]`, `cmp byte [reg+6/7], 0`); hook checks (`cmp byte [..], 0E9h`) or 0x20-stride arithmetic raise the score. The kind also covers sorted-Zw resolvers (SysWhispers2/3, FreshyCalls): a compare of an export name with the word `'Zw'` (`cmp word ptr [..], 775Ah`, `cmp ax, 775Ah` or `cmp eax, 775Ah`) with an export-directory read (`[reg+3Ch]` or `[reg+88h]`, not based on RSP or RBP) up to 64 bytes before or 160 bytes after it (scored lower unless a `[reg+3Ch]` load leads to a `[reg+88h]` load through a shared register); their comment says "sorted-Zw SSN resolver" | not known statically |
 | `sysenter` | x86 | `mov eax, SSN; [mov edx, esp]; sysenter`, the same through a `call` to a sysenter helper, and `mov edx, 7FFE0300h; call [edx]` (or `call edx`) | immediate |
 | `int2e` | x86 | `mov eax, SSN; [lea edx, [esp+4]]; int 2Eh` (also through a `call`) | immediate |
 | `wow64` | x86 | `mov eax, imm32; mov edx, imm32; call edx` (Windows 10/11 WoW64 ntdll) or `call dword ptr fs:[0C0h]` | low 16 bits of the immediate |
@@ -103,8 +103,8 @@ Besides the table of findings, the report (and the log) states:
   `syscall; ret` gadgets, `sysenter` helpers or stub shapes the detectors do
   not know. Only byte matches at an instruction start inside a function count,
   so the list stays empty for code that Binary Ninja has not analysed. The
-  search stops after 10000 matches per 1 MiB region, and the count is then
-  printed as "at least N";
+  search stops after 10000 unexplained byte matches per 1 MiB region (and
+  10000 in the whole scan), and the count is then printed as "at least N";
 - "at least N findings" when the scan stopped at its cap of 250000 findings.
 
 ## Commands

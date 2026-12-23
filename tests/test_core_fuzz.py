@@ -212,7 +212,9 @@ def test_fuzz_new_stub_shapes_x64():
         check_stubs(stubs, data, "x64")
         sites, capped = S.find_transfer_sites(data, "x64", stubs=stubs, limit=rng.choice((0, 1, 4, 100)))
         assert sites == sorted(set(sites)) and all(data[p:p + 2] in (b"\x0f\x05", b"\xcd\x2e") for p in sites)
-        assert not any(s.offset <= p < s.offset + S.MAX_STUB_SPAN for s in stubs for p in sites)
+        # resolver findings (hells_gate) hold no transfer instruction, so they explain no site
+        assert not any(s.offset <= p < s.offset + S.MAX_STUB_SPAN for s in stubs if s.kind != "hells_gate"
+                       for p in sites)
         assert isinstance(capped, bool)
 
 

@@ -522,6 +522,23 @@ def test_code_instruction_starts_keeps_only_decoded_instruction_starts():
     assert A.code_instruction_starts(bv, []) == []
 
 
+def test_code_instruction_starts_reports_progress_and_can_be_cancelled(monkeypatch):
+    monkeypatch.setattr(A, "APPLY_BATCH", 2)
+    bv = view()
+    bv.add_fake_function(0x1000, 0x1040)
+    addresses = list(range(0x1000, 0x1007))
+    done = []
+    assert A.code_instruction_starts(bv, addresses, progress=done.append, should_cancel=lambda: False) == addresses
+    assert done == [2, 4, 6]
+    polls = []
+
+    def cancel_on_second_poll():
+        polls.append(1)
+        return len(polls) == 2
+
+    assert A.code_instruction_starts(bv, addresses, should_cancel=cancel_on_second_poll) == addresses[:4]
+
+
 # --------------------------------------------------------------------------- removing annotations
 
 
