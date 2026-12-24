@@ -5,12 +5,10 @@ A Binary Ninja plugin that finds Windows system-call stubs in x64 and x86 code
 resolvers) and names them with per-build SSN (system service number) tables
 that it builds from the ntdll.dll and win32u.dll files you give it.
 
-Everything below is implemented and covered by the test suite in `tests/`.
-
 ## Installation
 
-Install it from the Extension Manager (`Plugins > Manage Extensions`) once it
-is listed there, or copy (or clone) this repository into the Binary Ninja
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or copy
+(or clone) this repository into the Binary Ninja
 user plugin directory (`Plugins > Open Plugin Folder...`) and restart Binary
 Ninja. It needs Binary Ninja build 10601 or later with Python 3 and no other
 packages.
@@ -31,8 +29,8 @@ packages.
 For `direct`, `indirect`, `sysenter` and `int2e` the immediate must have its
 upper 16 bits clear. The test vectors are assembled in `tests/synth.py` from
 the documented x86/x64 instruction encodings, in the stub layouts that Windows
-uses; no bytes are taken from Windows files. Ordinary code such as
-`mov r10, rcx; mov eax, 1` is a regression test.
+uses. A regression test checks that ordinary compiler output such as
+`mov r10, rcx; mov eax, 1` is not reported.
 
 ## Naming
 
@@ -41,7 +39,7 @@ use one of three numberings: `x64`, `wow64` (WoW64 numbers are the x64 numbers
 plus WoW64-only services such as `NtWow64ReadVirtualMemory64`; x64 tables are
 the fallback for `wow64` stubs) and `x86` (native 32-bit Windows).
 
-**No table is bundled.** SSNs change between Windows builds, sometimes between
+No table is bundled: SSNs change between Windows builds, sometimes between
 monthly updates of one version, and the plugin does not redistribute data
 taken from Windows files. Add the tables you need from your own files:
 
@@ -138,25 +136,23 @@ Group *Syscall Resolver* (`syscall_resolver.*`):
 |---|---|---|---|
 | `build` | Windows build | empty | Restrict naming to matching builds: an exact id (`10.0.26100.9818-x64`), a version (`10.0.26100.9818`), a build number (`26100`) or `build.revision` (`26100.9818`). An unknown value is reported and ignored. |
 | `minConfidence` | Minimum confidence | 0.0 | Drop findings below this confidence; the report says how many were hidden. |
-| `executableOnly` | Scan executable segments only | true | Scan executable segments only. |
-| `addComments` | Add comments | true | Write comments. |
-| `addTags` | Add tags | true | Write tags. |
-| `renameFunctions` | Rename stub functions | true | Rename `sub_...` stub functions. |
-| `applyPrototypes` | Apply Nt* prototypes | true | Apply `ntdll.dll` prototypes. |
+| `executableOnly` | Scan executable segments only | true | Scan only executable segments; when the view has none, all readable segments are scanned. |
+| `addComments` | Add comments | true | Write a one-line comment at each finding; earlier `[syscall-resolver]` lines are replaced. |
+| `addTags` | Add tags | true | Add a `Syscall` tag at each finding. |
+| `renameFunctions` | Rename stub functions | true | Rename a function that starts at a stub with one unambiguous name, only while it still has an analysis-generated `sub_...` name. |
+| `applyPrototypes` | Apply Nt* prototypes | true | Give such a renamed function the `ntdll.dll` type-library prototype unless it has a user type. |
 | `showReport` | Show report | true | Show the Markdown report after a scan. |
 | `databasePaths` | Extra SSN databases | empty | Extra `.json` / `.json.gz` SSN databases merged before each scan. |
 
 ## Limitations
 
-- No SSN table is bundled: names come only from the ntdll.dll / win32u.dll
-  files and database files you add (see Naming). Until then, findings carry
-  their SSN but no name.
+- No SSN table is bundled; add tables as described under Naming.
 - Detection works on byte patterns; there is no data-flow analysis. SSNs that
   are computed at run time (`dynamic`, `hells_gate`) are reported without a
   number or name.
-- A name is only as good as the table: an SSN hard-coded for another Windows
-  version can belong to a different function in the builds you loaded. Load
-  the ntdll.dll / win32u.dll of the targeted version and set `build`.
+- An SSN hard-coded for another Windows version can belong to a different
+  function in the builds you loaded. Load the ntdll.dll / win32u.dll of the
+  targeted version and set `build`.
 - `sysenter`/`int2e` stubs (native 32-bit Windows) are named only after you
   load a native 32-bit ntdll.dll.
 - Hooked-stub recovery needs at least three clean stubs in a regular array.
