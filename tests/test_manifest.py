@@ -108,7 +108,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.5"
+    assert version == "1.0.6"
     from syscall_resolver import __version__
 
     assert __version__ == version
