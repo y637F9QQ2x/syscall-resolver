@@ -260,7 +260,7 @@ Machine-dependent tests are skipped unless they are enabled:
 | Environment variable | Effect |
 |---|---|
 | `SYSCALL_RESOLVER_REAL_BINARIES=1` | Also test against the real `ntdll.dll`, `win32u.dll` (System32 and SysWOW64), `kernel32.dll`, `kernelbase.dll` and `user32.dll` of the machine (Windows). The files are only read in place. |
-| `SYSCALL_RESOLVER_SURVEY=1` | Scan every PE file in System32 and fail if any `hooked`, `dynamic`, `hells_gate` or `indirect` finding appears (slow). On Windows 11 24H2 (10.0.26100.9818) it passes over the 4310 x64/x86 PE files there. |
+| `SYSCALL_RESOLVER_SURVEY=1` | Scan every PE file in System32 and fail if any `hooked`, `dynamic`, `hells_gate` or `indirect` finding appears (slow). |
 | `SYSCALL_RESOLVER_PERF=1` | Also apply the tight wall-clock bounds of the performance tests. Without it those tests only catch algorithmic regressions. |
 | `BN_PYTHON_API=<dir>` | The directory that contains Binary Ninja's `binaryninja` Python package, for the test that compares the fake API with the real one. Without it the usual installation directories are tried, and the test is skipped when none is found. |
 
